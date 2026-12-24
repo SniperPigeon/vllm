@@ -4,7 +4,9 @@ import json
 
 import pytest
 import zstandard as zstd
-from parser import TokenUsage, iter_sessions, iter_shards, parse_session
+from parsers.freeinference import TokenUsage, iter_sessions, iter_shards, parse_session
+from workload import iter_workload, walk_sessions
+from workload.freeinference import adapt_session
 
 
 def session(name, *requests):
@@ -136,3 +138,53 @@ def test_compression_error_reports_the_shard(tmp_path):
     shard.write_bytes(b"invalid zstd")
     with pytest.raises(ValueError, match=shard.name):
         next(iter_sessions(shard))
+
+
+def test_dataset_reader_keeps_subagents_separate_and_preserves_launch_paths(tmp_path):
+    leaf = session("leaf", request(0))
+    branch = session("branch", request(0), request(1, leaf))
+    sibling = session("sibling", request(0))
+    parent = request(1, None, branch, sibling)
+    parent["block_ids"] = [9, 3, 9]
+    parent["provider_tokens"]["prompt"] = 123
+    first = root(request(0), parent)
+    second = dict(first, week="week-b")
+    for row in [first, second]:
+        directory = tmp_path / "release" / row["week"]
+        (directory / "traces").mkdir(parents=True)
+        name = "traces/day.jsonl"
+        (directory / "manifest.json").write_text(json.dumps({"files": {name: {}}}))
+        (directory / f"{name}.zst").write_bytes(zstd.compress(json.dumps(row).encode()))
+
+    tree, other = iter_workload(tmp_path, dataset="freeinference")
+    assert tree.namespace != other.namespace
+    assert tree.prefix_origin == other.prefix_origin == "observed"
+    assert tree.requests[1].input_len == tree.block_size * len(parent["block_ids"])
+    assert tree.requests[1].prompt_tokens == parent["provider_tokens"]["prompt"]
+    assert tree.requests[1].finish_reason == parent["finish_reason"]
+    assert tree.requests[0].subagents == {}
+    assert list(walk_sessions(tree)) == [(tree, ())]
+    paths = {
+        node.session_id: path
+        for node, path in walk_sessions(tree, include_subagents=True)
+    }
+    assert paths == {
+        "root": (),
+        "branch": ((1, 1),),
+        "leaf": ((1, 1), (1, 0)),
+        "sibling": ((1, 2),),
+    }
+    assert len(tree.requests) == len(first["requests"])
+
+
+def test_unsupported_dataset_does_not_fall_back_to_freeinference(tmp_path):
+    with pytest.raises(ValueError, match="Unsupported dataset"):
+        iter_workload(tmp_path, dataset="unknown")
+
+
+def test_duplicate_child_call_indices_cannot_silently_drop_a_session():
+    parent = request(0, session("one"), session("two"))
+    first, second = parent["tool_calls"]
+    second["call_index"] = first["call_index"]
+    with pytest.raises(ValueError, match="Duplicate subagent"):
+        adapt_session(parse_session(root(parent)))

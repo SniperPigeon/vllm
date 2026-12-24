@@ -12,6 +12,8 @@ from pathlib import Path
 import msgspec
 import zstandard as zstd
 
+BLOCK_TOKENS = 16
+
 
 @dataclass(slots=True)
 class TokenUsage:

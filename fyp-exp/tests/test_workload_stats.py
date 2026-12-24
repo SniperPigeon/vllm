@@ -5,9 +5,10 @@ from dataclasses import replace
 import numpy as np
 import pandas as pd
 import pytest
-from parser import Request, Session, TokenUsage, ToolCall
+from parsers.freeinference import BLOCK_TOKENS, Request, Session, TokenUsage, ToolCall
+from workload import WorkloadRequest, WorkloadSession, walk_sessions
+from workload.freeinference import adapt_session
 from workload_stats import (
-    BLOCK_TOKENS,
     concurrency_ms,
     request_rows,
     session_intervals,
@@ -20,8 +21,8 @@ def test_chained_prefix_stops_at_a_branch_or_the_shorter_input():
     path = list(range(9))
     for cut in range(len(path) + 1):
         for other in (path[:cut], path[:cut] + [len(path)]):
-            assert shared_tokens(path, other) == cut * BLOCK_TOKENS
-            assert shared_tokens(other, path) == cut * BLOCK_TOKENS
+            assert shared_tokens(path, other, BLOCK_TOKENS) == cut * BLOCK_TOKENS
+            assert shared_tokens(other, path, BLOCK_TOKENS) == cut * BLOCK_TOKENS
 
 
 def test_multiple_children_share_one_parent_gap_and_only_one_overlaps():
@@ -58,13 +59,13 @@ def test_multiple_children_share_one_parent_gap_and_only_one_overlaps():
         block_ids=[1, 3],
     )
     parent = replace(early, requests=[first, second])
-    before, after = request_rows(parent)
+    before, after = request_rows(adapt_session(parent))
     assert before["children"] == len(calls)
     assert before["overlap"] == 1
     assert after["gap_ms"] == second.start_ms - first.end_ms
     assert after["shared"] == BLOCK_TOKENS
     second.provider = "other"
-    assert list(request_rows(parent))[1]["shared"] is None
+    assert list(request_rows(adapt_session(parent)))[1]["shared"] is None
 
 
 def test_concurrency_includes_idle_and_splits_at_window_edges():
@@ -132,3 +133,32 @@ def test_waiting_peers_excludes_busy_sessions_and_ends_at_return(age):
                 waiting.add(r.sid)
         expected.append(len(waiting - busy))
     np.testing.assert_array_equal(waiting_peers(frame, age), expected)
+
+
+def test_unobserved_child_links_are_distinct_from_no_children():
+    req = WorkloadRequest(
+        step=0,
+        turn_id="turn",
+        trigger="user",
+        start_ms=0,
+        end_ms=1,
+        model="model",
+        input_len=19,
+        output_len=2,
+        block_ids=[7],
+        tool_count=1,
+    )
+    tree = WorkloadSession(
+        dataset="synthetic",
+        namespace="scope",
+        session_id="root",
+        start_ms=req.start_ms,
+        end_ms=req.end_ms,
+        block_size=16,
+        prefix_origin="reconstructed",
+        requests=[req],
+    )
+    assert list(walk_sessions(tree, include_subagents=True)) == [(tree, ())]
+    assert next(request_rows(tree))["children"] is None
+    known = replace(tree, requests=[replace(req, subagents={})])
+    assert next(request_rows(known))["children"] == 0
