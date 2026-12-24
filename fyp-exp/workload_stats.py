@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 from parser import Request, Session, iter_sessions, iter_shards
 
 BLOCK_TOKENS = 16
@@ -132,3 +133,36 @@ def concurrency_ms(
     result = np.zeros((len(edges) - 1, active.max() + 1), dtype=np.int64)
     np.add.at(result, (window, active), np.diff(t))
     return result
+
+
+def session_intervals(frame: pd.DataFrame) -> pd.DataFrame:
+    """Union overlapping or adjacent intervals separately for each session."""
+    rows = frame[["sid", "start_ms", "end_ms"]].sort_values(["sid", "start_ms"])
+    end = rows.groupby("sid", sort=False).end_ms.cummax()
+    split = rows.sid.ne(rows.sid.shift()) | rows.start_ms.gt(end.shift())
+    return rows.groupby(split.cumsum(), sort=False).agg(
+        sid=("sid", "first"), start_ms=("start_ms", "first"), end_ms=("end_ms", "max")
+    )
+
+
+def _active_at(intervals: pd.DataFrame, at: np.ndarray) -> np.ndarray:
+    starts = np.sort(intervals.start_ms)
+    ends = np.sort(intervals.end_ms)
+    return np.searchsorted(starts, at, "right") - np.searchsorted(ends, at, "right")
+
+
+def waiting_peers(requests: pd.DataFrame, age_ms: int | None = None) -> np.ndarray:
+    """Count other idle sessions with a later prefix match at each arrival.
+
+    Pass complete turns for one replay pool. Future matches are offline labels.
+    """
+    gaps = requests.loc[requests.shared.gt(0) & requests.gap_ms.gt(0)]
+    wait = gaps[["sid", "start_ms"]].rename(columns={"start_ms": "end_ms"})
+    wait["start_ms"] = wait.end_ms - gaps.gap_ms.astype("int64")
+    if age_ms is not None:
+        wait["end_ms"] = np.minimum(wait.end_ms, wait.start_ms + age_ms)
+    running = session_intervals(requests)
+    combined = session_intervals(pd.concat([running, wait], ignore_index=True))
+    at = requests.start_ms.to_numpy()
+    # Subtract busy sessions, including the arrival itself, even for overlapping turns.
+    return _active_at(combined, at) - _active_at(running, at)

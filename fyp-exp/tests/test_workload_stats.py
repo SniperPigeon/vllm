@@ -3,9 +3,17 @@
 from dataclasses import replace
 
 import numpy as np
+import pandas as pd
 import pytest
 from parser import Request, Session, TokenUsage, ToolCall
-from workload_stats import BLOCK_TOKENS, concurrency_ms, request_rows, shared_tokens
+from workload_stats import (
+    BLOCK_TOKENS,
+    concurrency_ms,
+    request_rows,
+    session_intervals,
+    shared_tokens,
+    waiting_peers,
+)
 
 
 def test_chained_prefix_stops_at_a_branch_or_the_shorter_input():
@@ -79,3 +87,48 @@ def test_empty_window_and_reversed_interval():
     np.testing.assert_array_equal(concurrency_ms(empty, empty, edges), [np.diff(edges)])
     with pytest.raises(ValueError, match="ends before"):
         concurrency_ms(edges[1:], edges[:1], edges)
+
+
+def test_distinct_sessions_merge_nested_overlaps_but_keep_idle_gaps():
+    frame = pd.DataFrame(
+        {
+            "sid": [1, 1, 2, 1, 1],
+            "start_ms": [5, 3, 3, 1, 10],
+            "end_ms": [8, 4, 4, 6, 12],
+        }
+    )
+    spans = session_intervals(frame)
+    assert len(spans) == 3
+    for t in range(frame.end_ms.max()):
+        busy = frame[(frame.start_ms <= t) & (t < frame.end_ms)]
+        active = spans[(spans.start_ms <= t) & (t < spans.end_ms)]
+        assert sorted(active.sid) == sorted(busy.sid.unique())
+
+
+@pytest.mark.parametrize("age", [None, 5])
+def test_waiting_peers_excludes_busy_sessions_and_ends_at_return(age):
+    frame = pd.DataFrame(
+        {
+            "sid": [1, 1, 1, 2, 2, 3, 3, 3, 3],
+            "start_ms": [0, 6, 12, 1, 10, 2, 7, 8, 12],
+            "end_ms": [2, 8, 13, 2, 11, 3, 8, 9, 13],
+            "gap_ms": [None, None, 10, None, 8, None, None, None, None],
+            "shared": [None, None, 16, None, 0, None, None, None, None],
+        }
+    )
+    expected = []
+    for t in frame.start_ms:
+        waiting = set()
+        busy = set()
+        for r in frame.itertuples():
+            if r.start_ms <= t < r.end_ms:
+                busy.add(r.sid)
+            elapsed = t - (r.start_ms - r.gap_ms)
+            if (
+                r.shared > 0
+                and 0 <= elapsed < r.gap_ms
+                and (age is None or elapsed < age)
+            ):
+                waiting.add(r.sid)
+        expected.append(len(waiting - busy))
+    np.testing.assert_array_equal(waiting_peers(frame, age), expected)
