@@ -20,6 +20,7 @@ class CacheResult:
     block_size: int
     rows: list[dict]
     failure: dict | None = None
+    scheduler_stats: dict | None = None
 
 
 class _History:

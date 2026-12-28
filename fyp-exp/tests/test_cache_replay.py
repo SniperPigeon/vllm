@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import csv
 import json
+import math
 from dataclasses import replace
 
 import pytest
 from replay.cache import simulate
 from replay.report import run_sweep, summarize
+from replay.scheduler import ScheduleOptions, simulate_scheduler
 from workload import WorkloadRequest, WorkloadSession
 from workload.generator import generate_plan
 from workload.plan import PlanConfig, ReplayPlan, TokenConfig, Window
@@ -170,3 +172,144 @@ def test_no_returns_and_invalid_intervals(tmp_path):
     with pytest.raises(ValueError, match="duration"):
         run_sweep(plan, [size], tmp_path / "out")
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("budget", [10, 16, 32, 64])
+def test_chunk_budget_controls_first_output_and_decode(budget):
+    plan = make_plan((100, 101, [1, 2, 3, 4], 5))
+    req = plan.requests[0]
+    options = ScheduleOptions(step_ms=2.5, max_num_batched_tokens=budget)
+    run = simulate_scheduler(plan, req.input_len + req.block_size, options)
+    (row,) = run.rows
+    chunks = math.ceil(req.input_len / budget)
+    assert row["prefill_steps"] == chunks
+    assert row["partial_prefills"] == chunks - 1
+    assert row["first_token_ms"] == req.arrival_ms + chunks * options.step_ms
+    assert (
+        row["finish_ms"]
+        == row["first_token_ms"] + (req.output_len - 1) * options.step_ms
+    )
+    assert row["prompt_work"] == req.input_len
+    assert row["decode_work"] == req.output_len - 1
+    assert summarize(run)["max_batch_tokens"] <= budget
+
+
+def test_native_preemption_reuses_surviving_prefix_and_counts_only_redone_tokens():
+    plan = make_plan((0, 1, [1, 2], 4), (0, 1, [3, 4], 4))
+    a, b = plan.requests
+    capacity = a.input_len + b.input_len
+    options = ScheduleOptions(step_ms=1, max_num_batched_tokens=capacity)
+    run = simulate_scheduler(plan, capacity, options)
+    first, victim = run.rows
+    assert first["preemptions"] == 0
+    assert victim["preemptions"] == victim["resumes"] == 1
+    assert victim["resume_hits"] == b.input_len - b.block_size
+    assert victim["history_loss"] == victim["hit"] == 0
+    assert victim["preemption_recompute"] == b.input_len - victim["resume_hits"]
+    assert (
+        victim["prompt_work"]
+        == victim["initial_prefill"] + victim["preemption_recompute"]
+    )
+    assert victim["decode_work"] == b.output_len - 1
+    assert victim["resume_wait_ms"] > 0
+    assert victim["finish_ms"] > first["finish_ms"]
+    assert summarize(run)["active_peak"] == capacity
+    # With one fewer block, full-input admission queues the second request.
+    queued = simulate_scheduler(plan, capacity - b.block_size, options)
+    arow, brow = queued.rows
+    assert brow["admit_ms"] == arow["finish_ms"]
+    assert summarize(queued)["preemptions"] == 0
+
+
+@pytest.mark.parametrize("size", [4, 16])
+def test_restore_includes_previously_hit_blocks_without_counting_them_twice(size):
+    seed = [8, 9]
+    plan = make_plan(
+        (0, 1, seed, 1),
+        (1, 2, [1, 2], size + 2),
+        (1, 2, seed + [10], 4),
+        size=size,
+    )
+    # The first decoder grows by two blocks, evicting one adopted and one
+    # locally computed block from the victim.
+    capacity = 5 * size
+    options = ScheduleOptions(step_ms=1, max_num_batched_tokens=capacity)
+    _, _, victim = simulate_scheduler(plan, capacity, options).rows
+    assert victim["hit"] == len(seed) * size
+    assert victim["resume_hits"] == victim["hit"] - size
+    assert victim["preemption_restore"] == 2 * size
+    assert victim["preemption_recompute"] == victim["repeated_prompt"] == size
+    assert victim["repeated_decode"] == 0
+
+
+def test_preemption_can_repeat_decode_positions_without_repeating_prompt():
+    size = 16
+    plan = make_plan((0, 1, [1], size + 2), (0, 1, [2], size + 2), size=size)
+    capacity = 4 * size
+    options = ScheduleOptions(step_ms=1, max_num_batched_tokens=capacity)
+    run = simulate_scheduler(plan, capacity, options)
+    _, victim = run.rows
+    assert victim["resume_hits"] == victim["input_len"]
+    assert victim["repeated_prompt"] == 0
+    assert victim["preemption_recompute"] == victim["repeated_decode"] == size
+    assert victim["decode_work"] == victim["output_len"] - 1 + size
+    assert summarize(run)["repeated_decode"] == size
+
+
+def test_chunks_publish_before_completion_and_full_resume_can_avoid_recompute():
+    prefix = [1, 2, 3, 4]
+    plan = make_plan((0, 1, prefix, 3), (0, 1, prefix, 3))
+    req = plan.requests[0]
+    capacity = req.input_len + 2 * req.block_size
+    options = ScheduleOptions(step_ms=1, max_num_batched_tokens=capacity)
+    run = simulate_scheduler(plan, capacity, options)
+    first, other = run.rows
+    assert other["admit_ms"] < first["finish_ms"]
+    assert other["hit"] == other["eligible"] == req.input_len - req.block_size
+    assert other["preemptions"] == 1
+    assert other["resume_hits"] == req.input_len
+    assert other["preemption_recompute"] == 0
+
+
+def test_mixed_batches_and_sequence_limit():
+    plan = make_plan((0, 1, [1, 2], 4), (1, 2, [3, 4, 5], 2))
+    options = ScheduleOptions(
+        step_ms=1, max_num_batched_tokens=plan.requests[0].input_len
+    )
+    capacity = sum(r.input_len + r.block_size for r in plan.requests)
+    together = simulate_scheduler(plan, capacity, options)
+    alone = simulate_scheduler(plan, capacity, replace(options, max_num_seqs=1))
+    assert summarize(together)["mixed_steps"] > 0
+    assert summarize(alone)["mixed_steps"] == 0
+    assert together.rows[1]["wait_ms"] < alone.rows[1]["wait_ms"]
+
+
+def test_closed_loop_uses_actual_simulated_finish_and_parallel_dependencies():
+    plan = make_plan((0, 2, [1, 2], 3), (0, 3, [7, 8], 1), (100, 104, [1, 2, 3], 2))
+    first, other, child = plan.requests
+    child.dependencies = {first.request_id: 7, other.request_id: 12}
+    child.release_ms = None
+    options = ScheduleOptions(step_ms=2, max_num_batched_tokens=64)
+    capacity = 8 * first.block_size
+    actual = simulate_scheduler(plan, capacity, replace(options, mode="closed"))
+    a, b, c = actual.rows
+    assert c["arrival_ms"] == max(a["finish_ms"] + 7, b["finish_ms"] + 12)
+    assert c["admit_ms"] == c["arrival_ms"]
+    original = simulate_scheduler(plan, capacity, options)
+    assert original.rows[-1]["arrival_ms"] == child.arrival_ms
+
+
+def test_scheduled_sweep_reports_infeasible_and_is_reproducible(tmp_path):
+    plan = make_plan((0, 1, [1, 2, 3], 2))
+    req = plan.requests[0]
+    cap = req.input_len + req.block_size
+    options = ScheduleOptions(step_ms=1, max_num_batched_tokens=req.block_size)
+    report = run_sweep(plan, [cap - 1, cap], tmp_path / "sweep", scheduling=options)
+    first, second = report["runs"]
+    assert first["status"] == "infeasible" and first["reason"] == "request_too_large"
+    assert second["status"] == "ok"
+    assert report["clock"] == "fixed_step"
+    assert second == summarize(simulate_scheduler(plan, cap, options))
+    assert second["chunked_requests"] == 1
+    with pytest.raises(ValueError, match="step_ms"):
+        replace(options, step_ms=0)
