@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Adapt FreeInference records without copying token block lists."""
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Set
 from pathlib import Path
 
 from parsers import freeinference as fi
@@ -51,8 +51,12 @@ def _adapt_request(req: fi.Request) -> WorkloadRequest:
     )
 
 
-def iter_roots(root: Path) -> Iterator[WorkloadSession]:
+def iter_roots(
+    root: Path, *, namespaces: Set[str] | None = None
+) -> Iterator[WorkloadSession]:
     for shard in fi.iter_shards(root):
+        if namespaces is not None and shard.parents[1].name not in namespaces:
+            continue
         for tree in fi.iter_sessions(shard):
             yield adapt_session(tree)
             del tree

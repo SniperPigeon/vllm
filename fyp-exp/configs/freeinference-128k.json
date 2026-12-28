@@ -1,0 +1,20 @@
+{
+  "dataset": "freeinference",
+  "model": "deepseek-v4-flash",
+  "provider": "A",
+  "cohort": "non_eval",
+  "max_model_len": 131072,
+  "windows": [
+    {
+      "namespace": "2026-08-09_2026-08-15",
+      "start_ms": 1786291200000,
+      "end_ms": 1786294800000
+    }
+  ],
+  "tokens": {
+    "first": 1000,
+    "split": 62000,
+    "stop": 64000
+  },
+  "seed": 42
+}
