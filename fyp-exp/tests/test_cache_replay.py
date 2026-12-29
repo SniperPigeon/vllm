@@ -46,6 +46,7 @@ def plan_config(end_ms, sharing="pool"):
         max_model_len=4096,
         windows=(Window(0, end_ms + 1),),
         tokens=TokenConfig(1, 100, 200),
+        cohort="all",
         sharing=sharing,
     )
 
@@ -90,7 +91,7 @@ def test_domain_branch_identity_and_last_block_limit():
     assert repeat["initial_prefill"] == size
     assert fork["eligible"] == fork["hit"] == 0
     assert back["hit"] == cold["input_len"]
-    isolated = make_plan((0, 1, [1, 2], 1), (1, 2, [1, 2, 3], 1), sharing="session")
+    isolated = make_plan((0, 1, [1, 2], 1), (1, 2, [1, 2, 3], 1), sharing="disabled")
     assert simulate(isolated, 5 * size).rows[-1]["eligible"] == 0
 
 

@@ -32,9 +32,7 @@ class _Builder:
                 rid = f"r{len(self.requests)}"
                 arrival = r.start_ms - window.start_ms + window.offset_ms
                 scope = (stream, session.namespace)
-                if self.config.sharing == "session":
-                    scope += (self.sid,)
-                elif self.config.sharing == "disabled":
+                if self.config.sharing == "disabled":
                     scope += (rid,)
                 # Only a child launch can overlap its predecessor in the trace.
                 gap = r.start_ms - previous[1] if previous else 0

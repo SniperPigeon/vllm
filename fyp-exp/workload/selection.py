@@ -34,7 +34,7 @@ def _reject(turn: list[WorkloadRequest], size: int, config: PlanConfig) -> str |
         if (
             not math.isfinite(r.start_ms)
             or not math.isfinite(r.end_ms)
-            or r.end_ms < r.start_ms
+            or r.end_ms <= r.start_ms
         ):
             return "invalid_time"
         if not r.block_ids or size <= 0 or r.input_len != len(r.block_ids) * size:

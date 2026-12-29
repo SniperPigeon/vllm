@@ -69,10 +69,10 @@ class PlanConfig:
     tokens: TokenConfig
     seed: int = 0
     warmup_ms: float = 0
-    cohort: Literal["all", "non_eval", "eval_only"] = "all"
+    cohort: Literal["all", "non_eval", "eval_only"] = "non_eval"
     whole_session: bool = False
     sample_size: int | None = None
-    sharing: Literal["session", "pool", "disabled"] = "pool"
+    sharing: Literal["pool", "disabled"] = "pool"
     subagents: Literal["ignore", "independent"] = "ignore"
 
     def __post_init__(self):
@@ -84,7 +84,7 @@ class PlanConfig:
             raise ValueError("Expected a positive sample_size")
         if (
             self.cohort not in ("all", "non_eval", "eval_only")
-            or self.sharing not in ("session", "pool", "disabled")
+            or self.sharing not in ("pool", "disabled")
             or self.subagents not in ("ignore", "independent")
         ):
             raise ValueError("Unsupported workload option")

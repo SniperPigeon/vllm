@@ -82,6 +82,15 @@ def test_overlapping_turn_is_rejected_and_touching_turn_waits_for_completion(cfg
     assert b.predecessor_id == a.request_id and b.gap_ms == 0
 
 
+def test_zero_duration_rejects_the_entire_turn(cfg, chain):
+    _, tool, user = chain.requests
+    tool.end_ms = tool.start_ms
+    plan = generate_plan([chain], cfg)
+    (remaining,) = plan.requests
+    assert remaining.arrival_ms == user.start_ms - cfg.windows[0].start_ms
+    assert plan.summary["selection"]["invalid_time"] == 1
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -137,8 +146,11 @@ def test_cohort_explicit_and_seeded_selection(cfg):
         root(request(0, 100 + k), name=str(k), harness=h)
         for k, h in enumerate(["agent", "eval:x", "cli", None])
     ]
-    assert len(generate_plan(roots, replace(cfg, cohort="non_eval")).requests) == 2
+    default = generate_plan(roots, cfg)
+    assert all(label.is_eval is False for label in default.labels.values())
+    assert len(default.requests) == 2
     assert len(generate_plan(roots, replace(cfg, cohort="eval_only")).requests) == 1
+    cfg = replace(cfg, cohort="all")
     assert len(generate_plan(roots, cfg).requests) == len(roots)
     selected = roots[-1]
     single = generate_plan(
@@ -169,7 +181,7 @@ def test_window_multiplex_preserves_gaps_and_separates_copies(cfg, chain):
             assert plan.labels[b.predecessor_id].stream == 1
 
 
-@pytest.mark.parametrize("sharing", [None, "session", "pool", "disabled"])
+@pytest.mark.parametrize("sharing", [None, "pool", "disabled"])
 def test_token_mapping_preserves_only_allowed_prefixes(cfg, chain, sharing):
     config = cfg if sharing is None else replace(cfg, sharing=sharing)
     twin = replace(chain, session_id="twin")
@@ -217,6 +229,7 @@ def test_independent_children_keep_their_launchers_and_do_not_gate_parent(cfg, c
     for r in children:
         label = labels[r.request_id]
         assert r.predecessor_id == label.launcher
+        assert r.mapping_scope == parents[0].mapping_scope
     assert children[0].predecessor_id == parents[0].request_id
     assert children[0].gap_ms == 0 and labels[children[0].request_id].launch_clipped
     assert children[1].predecessor_id == children[0].request_id
