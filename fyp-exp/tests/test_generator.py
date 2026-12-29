@@ -75,11 +75,27 @@ def test_two_clocks_share_one_plan_and_only_charge_one_tool_gap(cfg, chain):
     for finish in [first.source_duration_ms / 2, first.source_duration_ms * 2]:
         done = {first.request_id: finish}
         assert ready_ms(tool, "closed", done) == finish + gap
-        assert ready_ms(user, "closed", done) == user.arrival_ms
+        assert ready_ms(user, "closed", done) is None
+    assert user.release_ms == user.arrival_ms
+    assert user.dependencies == {tool.request_id: 0}
+    for finish in (user.arrival_ms - 1, user.arrival_ms + 1):
+        done = {tool.request_id: finish}
+        assert ready_ms(user, "closed", done) == max(user.arrival_ms, finish)
+        assert ready_ms(user, "open", done) == user.arrival_ms
     sequential = generate_plan([chain], replace(cfg, user_turns="sequential"))
     last = sequential.requests[-1]
     think = chain.requests[-1].start_ms - chain.requests[-2].end_ms
     assert last.release_ms is None and last.dependencies == {tool.request_id: think}
+
+
+def test_external_keeps_source_overlap_but_orders_touching_turns(cfg):
+    a = request(0, 100)
+    overlap = request(1, a.end_ms - 1, turn=1)
+    next_turn = request(2, overlap.end_ms, turn=2)
+    _, b, c = generate_plan([root(a, overlap, next_turn)], cfg).requests
+    assert ready_ms(b, "closed", {}) == b.arrival_ms
+    assert c.dependencies == {b.request_id: 0}
+    assert c.release_ms == c.arrival_ms
 
 
 def test_release_and_multiple_predecessors_are_all_lower_bounds(cfg, chain):
@@ -105,7 +121,7 @@ def test_release_and_multiple_predecessors_are_all_lower_bounds(cfg, chain):
         {"step": 3},
     ],
 )
-def test_invalid_turn_is_removed_without_reconnecting_user_history(cfg, chain, bad):
+def test_gap_keeps_external_time_and_waits_only_for_last_kept_turn(cfg, chain, bad):
     earlier = request(0, 100, turn=-1)
     first, second, last = chain.requests
     history = root(
@@ -116,7 +132,9 @@ def test_invalid_turn_is_removed_without_reconnecting_user_history(cfg, chain, b
     )
     plan = generate_plan([history], replace(cfg, user_turns="sequential"))
     a, b = plan.requests
-    assert not b.dependencies and b.release_ms == b.arrival_ms
+    assert b.release_ms == b.arrival_ms
+    assert b.dependencies == {a.request_id: 0}
+    assert ready_ms(b, "closed", {a.request_id: b.arrival_ms + 1}) == b.arrival_ms + 1
     assert plan.labels[b.request_id].history_gap and a.session_id == b.session_id
     with pytest.raises(ValueError, match="eligible"):
         generate_plan([history], replace(cfg, whole_session=True))
@@ -175,9 +193,9 @@ def test_window_multiplex_preserves_gaps_and_separates_copies(cfg, chain):
         assert a.dependencies.keys().isdisjoint(b.dependencies)
 
 
-@pytest.mark.parametrize("sharing", ["session", "pool", "disabled"])
+@pytest.mark.parametrize("sharing", [None, "session", "pool", "disabled"])
 def test_token_mapping_preserves_only_allowed_prefixes(cfg, chain, sharing):
-    config = replace(cfg, sharing=sharing)
+    config = cfg if sharing is None else replace(cfg, sharing=sharing)
     twin = replace(chain, session_id="twin")
     foreign = replace(twin, namespace="other-week")
     plan = generate_plan([chain, twin, foreign], config)
@@ -198,7 +216,7 @@ def test_token_mapping_preserves_only_allowed_prefixes(cfg, chain, sharing):
         )
         prompts.append(p.prompt_token_ids)
     a, b, c, more, _, _, fork, *_ = prompts
-    assert (a == b) == (sharing == "pool")
+    assert (a == b) == (sharing in (None, "pool"))
     assert a != c
     assert (a == more[: len(a)]) == (sharing != "disabled")
     assert (a[: chain.block_size] == fork[: chain.block_size]) == (

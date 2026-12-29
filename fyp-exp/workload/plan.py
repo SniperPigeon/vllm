@@ -72,7 +72,7 @@ class PlanConfig:
     cohort: Literal["all", "non_eval", "eval_only"] = "all"
     whole_session: bool = False
     sample_size: int | None = None
-    sharing: Literal["session", "pool", "disabled"] = "session"
+    sharing: Literal["session", "pool", "disabled"] = "pool"
     user_turns: Literal["external", "sequential"] = "external"
     subagents: Literal["ignore", "independent"] = "ignore"
 

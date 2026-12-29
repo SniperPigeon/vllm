@@ -26,7 +26,12 @@ def main():
             help="Usable KV token positions, rounded down to whole blocks",
         )
         sub.add_argument("--out", type=Path, required=True)
-    scheduler.add_argument("--mode", choices=("open", "closed"), default="open")
+    scheduler.add_argument(
+        "--mode",
+        choices=("open", "closed"),
+        default="closed",
+        help="Respect plan dependencies (default) or force source arrivals (open)",
+    )
     scheduler.add_argument(
         "--step-ms",
         type=float,

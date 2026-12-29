@@ -291,11 +291,11 @@ def test_closed_loop_uses_actual_simulated_finish_and_parallel_dependencies():
     child.release_ms = None
     options = ScheduleOptions(step_ms=2, max_num_batched_tokens=64)
     capacity = 8 * first.block_size
-    actual = simulate_scheduler(plan, capacity, replace(options, mode="closed"))
+    actual = simulate_scheduler(plan, capacity, options)
     a, b, c = actual.rows
     assert c["arrival_ms"] == max(a["finish_ms"] + 7, b["finish_ms"] + 12)
     assert c["admit_ms"] == c["arrival_ms"]
-    original = simulate_scheduler(plan, capacity, options)
+    original = simulate_scheduler(plan, capacity, replace(options, mode="open"))
     assert original.rows[-1]["arrival_ms"] == child.arrival_ms
 
 

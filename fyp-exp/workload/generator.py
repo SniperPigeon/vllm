@@ -29,8 +29,6 @@ class _Builder:
         launcher = steps[path[:-1], path[-1][0]] if path else None
         previous = None
         for turn_id, turn in enumerate(session.turns):
-            if turn.history_gap or self.config.user_turns == "external":
-                previous = None
             for i, r in enumerate(turn.requests):
                 rid = f"r{len(self.requests)}"
                 arrival = r.start_ms - window.start_ms + window.offset_ms
@@ -39,13 +37,22 @@ class _Builder:
                     scope += (self.sid,)
                 elif self.config.sharing == "disabled":
                     scope += (rid,)
-                deps, clipped = dependencies(r.start_ms, previous, launcher)
+                external = i == 0 and (
+                    turn.history_gap or self.config.user_turns == "external"
+                )
+                deps, clipped = dependencies(
+                    r.start_ms, None if external else previous, launcher
+                )
+                release = None if deps else arrival
+                # Preserve the external clock but never overtake a serial turn.
+                if external and previous is not None and r.start_ms >= previous[1]:
+                    deps[previous[0]] = 0
                 req = ReplayRequest(
                     request_id=rid,
                     session_id=self.sid,
                     turn_id=turn_id,
                     arrival_ms=arrival,
-                    release_ms=None if deps else arrival,
+                    release_ms=release,
                     dependencies=deps,
                     input_len=r.input_len,
                     output_len=r.output_len,

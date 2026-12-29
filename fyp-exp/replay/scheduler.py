@@ -30,7 +30,7 @@ class ScheduleOptions:
     step_ms: float
     max_num_batched_tokens: int = 2048
     max_num_seqs: int = 4
-    mode: Literal["open", "closed"] = "open"
+    mode: Literal["open", "closed"] = "closed"
 
     def __post_init__(self):
         if not math.isfinite(self.step_ms) or self.step_ms <= 0:
