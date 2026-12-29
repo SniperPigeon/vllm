@@ -4,7 +4,6 @@
 
 import math
 from dataclasses import dataclass, field
-from typing import Literal
 
 from workload.plan import ReplayPlan
 from workload.tokens import TokenMapper
@@ -30,7 +29,6 @@ class ScheduleOptions:
     step_ms: float
     max_num_batched_tokens: int = 2048
     max_num_seqs: int = 4
-    mode: Literal["open", "closed"] = "closed"
     prefill_alpha: float = 0.0
     prefill_beta: float = 0.0
 
@@ -42,8 +40,6 @@ class ScheduleOptions:
                 raise ValueError("Prefill costs must be finite and nonnegative")
         if not 0 < self.max_num_seqs <= self.max_num_batched_tokens:
             raise ValueError("Expected 0 < max_num_seqs <= max_num_batched_tokens")
-        if self.mode not in ("open", "closed"):
-            raise ValueError(f"Unknown arrival mode: {self.mode}")
 
 
 @dataclass(slots=True)
@@ -191,7 +187,7 @@ def _run(
 ) -> CacheResult:
     size = plan.requests[0].block_size
     pool = scheduler.kv_cache_manager.block_pool
-    queue = ArrivalQueue(plan.requests, options.mode)
+    queue = ArrivalQueue(plan.requests)
     mapper = TokenMapper(plan.config)
     init_none_hash(sha256)
     hasher = get_request_block_hasher(size, sha256)
@@ -282,7 +278,7 @@ def _run(
                 rid = response.request_id
                 active.pop(rid).complete(now)
                 queue.complete(rid, now)
-    assert len(queue.finished) == len(plan.requests)
+    assert len(rows) == len(plan.requests)
     assert pool.get_num_free_blocks() == capacity_tokens // size
     return CacheResult(
         capacity_tokens,

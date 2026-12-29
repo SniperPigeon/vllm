@@ -35,16 +35,19 @@ def make_plan(*intervals, size=16, sharing="pool"):
                 "fixture", "week", str(i), start, end, size, "observed", [req]
             )
         )
-    config = PlanConfig(
+    return generate_plan(roots, plan_config(max(r.end_ms for r in roots), sharing))
+
+
+def plan_config(end_ms, sharing="pool"):
+    return PlanConfig(
         dataset="fixture",
         model="m",
         provider=None,
         max_model_len=4096,
-        windows=(Window(0, max(r.end_ms for r in roots) + 1),),
+        windows=(Window(0, end_ms + 1),),
         tokens=TokenConfig(1, 100, 200),
         sharing=sharing,
     )
-    return generate_plan(roots, config)
 
 
 @pytest.mark.parametrize("size", [8, 16, 32])
@@ -123,8 +126,7 @@ def test_last_sample_and_uncached_tail_slot_have_different_lifetimes():
 def test_source_clock_ignores_dependencies_and_keeps_plan_order():
     plan = make_plan((0, 2, [1], 1), (0, 1, [1], 1), (1_000_000, 1_000_001, [1, 2], 1))
     a, b, c = plan.requests
-    c.dependencies = {a.request_id: 0}
-    c.release_ms = None
+    c.predecessor_id = a.request_id
     rows = simulate(plan, 4 * a.block_size).rows
     assert [r["request_id"] for r in rows] == [a.request_id, b.request_id, c.request_id]
     assert rows[-1]["arrival_ms"] == c.arrival_ms
@@ -284,19 +286,43 @@ def test_mixed_batches_and_sequence_limit():
     assert together.rows[1]["wait_ms"] < alone.rows[1]["wait_ms"]
 
 
-def test_closed_loop_uses_actual_simulated_finish_and_parallel_dependencies():
-    plan = make_plan((0, 2, [1, 2], 3), (0, 3, [7, 8], 1), (100, 104, [1, 2, 3], 2))
-    first, other, child = plan.requests
-    child.dependencies = {first.request_id: 7, other.request_id: 12}
-    child.release_ms = None
-    options = ScheduleOptions(step_ms=2, max_num_batched_tokens=64)
-    capacity = 8 * first.block_size
-    actual = simulate_scheduler(plan, capacity, options)
-    a, b, c = actual.rows
-    assert c["arrival_ms"] == max(a["finish_ms"] + 7, b["finish_ms"] + 12)
-    assert c["admit_ms"] == c["arrival_ms"]
-    original = simulate_scheduler(plan, capacity, replace(options, mode="open"))
-    assert original.rows[-1]["arrival_ms"] == child.arrival_ms
+@pytest.mark.parametrize("step_ms", [1, 12])
+def test_scheduler_moves_whole_chain_while_preserving_gaps_and_other_roots(step_ms):
+    first = WorkloadRequest(
+        step=0,
+        turn_id=0,
+        trigger="user",
+        start_ms=0,
+        end_ms=8,
+        model="m",
+        input_len=16,
+        output_len=2,
+        block_ids=[1],
+        tool_count=1,
+    )
+    tool = replace(first, step=1, trigger="tool", start_ms=11, end_ms=19, tool_count=0)
+    user = replace(first, step=2, turn_id=1, start_ms=32, end_ms=40, tool_count=0)
+    session = WorkloadSession(
+        "fixture", "week", "a", 0, user.end_ms, 16, "observed", [first, tool, user]
+    )
+    external = replace(user, step=0, turn_id=0, start_ms=2, end_ms=10)
+    other = replace(session, session_id="b", start_ms=2, end_ms=10, requests=[external])
+    plan = generate_plan([session, other], plan_config(user.end_ms))
+    run = simulate_scheduler(
+        plan, 4 * first.input_len, ScheduleOptions(step_ms=step_ms)
+    )
+    a, root, b, c = run.rows
+    assert root["arrival_ms"] == external.start_ms
+    assert b["arrival_ms"] == a["finish_ms"] + (tool.start_ms - first.end_ms)
+    assert c["arrival_ms"] == b["finish_ms"] + (user.start_ms - tool.end_ms)
+    assert (c["arrival_ms"] < user.start_ms) == (a["finish_ms"] < first.end_ms)
+    fixed = simulate(plan, 4 * first.input_len)
+    assert [r["arrival_ms"] for r in fixed.rows] == [
+        first.start_ms,
+        external.start_ms,
+        tool.start_ms,
+        user.start_ms,
+    ]
 
 
 def test_scheduled_sweep_reports_infeasible_and_is_reproducible(tmp_path):
@@ -308,7 +334,7 @@ def test_scheduled_sweep_reports_infeasible_and_is_reproducible(tmp_path):
     first, second = report["runs"]
     assert first["status"] == "infeasible" and first["reason"] == "request_too_large"
     assert second["status"] == "ok"
-    assert report["clock"] == "fixed_step"
+    assert report["clock"] == "session_open_step_closed"
     assert second == summarize(simulate_scheduler(plan, cap, options))
     assert second["chunked_requests"] == 1
     with pytest.raises(ValueError, match="step_ms"):
@@ -354,7 +380,7 @@ def test_prefill_cost_is_shared_by_entire_batch(tmp_path):
         == (start + options.step_ms + c["input_len"] * options.prefill_alpha)
     )
     report = run_sweep(plan, [capacity], tmp_path / "sweep", scheduling=options)
-    assert report["clock"] == "prefill_cost"
+    assert report["clock"] == "session_open_step_closed"
     summary = report["runs"][0]
     assert summary["prefill_batches"] == summary["steps"] == 2
     assert summary["prefill_steps"] == len(plan.requests)

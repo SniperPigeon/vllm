@@ -73,7 +73,6 @@ class PlanConfig:
     whole_session: bool = False
     sample_size: int | None = None
     sharing: Literal["session", "pool", "disabled"] = "pool"
-    user_turns: Literal["external", "sequential"] = "external"
     subagents: Literal["ignore", "independent"] = "ignore"
 
     def __post_init__(self):
@@ -86,7 +85,6 @@ class PlanConfig:
         if (
             self.cohort not in ("all", "non_eval", "eval_only")
             or self.sharing not in ("session", "pool", "disabled")
-            or self.user_turns not in ("external", "sequential")
             or self.subagents not in ("ignore", "independent")
         ):
             raise ValueError("Unsupported workload option")
@@ -100,12 +98,14 @@ def block_key(scope: int, block: int) -> int:
 
 @dataclass(slots=True)
 class ReplayRequest:
+    """Source arrival for cache replay. Only roots keep it during scheduling."""
+
     request_id: str
     session_id: int
     turn_id: int
     arrival_ms: float
-    release_ms: float | None
-    dependencies: dict[str, float]
+    predecessor_id: str | None
+    gap_ms: float
     input_len: int
     output_len: int
     block_size: int
@@ -153,13 +153,11 @@ class ReplayPlan:
         for r in self.requests:
             if self.labels[r.request_id].request_id != r.request_id:
                 raise ValueError("Mismatched offline label")
-            if not r.dependencies.keys() <= ids:
-                raise ValueError(f"Unknown dependency for {r.request_id}")
-            if r.release_ms is None and not r.dependencies:
-                raise ValueError("A root needs a release time")
-            times = [r.arrival_ms, r.source_duration_ms, *r.dependencies.values()]
-            if r.release_ms is not None:
-                times.append(r.release_ms)
+            if r.predecessor_id is not None:
+                if r.predecessor_id not in ids:
+                    raise ValueError(f"Unknown predecessor for {r.request_id}")
+                graph.add(r.request_id, r.predecessor_id)
+            times = (r.arrival_ms, r.source_duration_ms, r.gap_ms)
             if any(t < 0 or not math.isfinite(t) for t in times):
                 raise ValueError("Invalid replay time")
             if (
@@ -176,7 +174,6 @@ class ReplayPlan:
                 or block_key(r.mapping_scope, max(r.block_ids)) >= space
             ):
                 raise ValueError("Invalid block path or insufficient input alphabet")
-            graph.add(r.request_id, *r.dependencies)
         graph.prepare()
 
     def save(self, directory: Path) -> None:

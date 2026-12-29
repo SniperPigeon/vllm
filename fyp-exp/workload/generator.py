@@ -5,7 +5,6 @@
 from collections import Counter
 from collections.abc import Iterable, Set
 
-from .dependencies import dependencies
 from .multiplex import select_streams
 from .plan import Label, PlanConfig, ReplayPlan, ReplayRequest
 from .records import CallPath, WorkloadSession
@@ -27,7 +26,7 @@ class _Builder:
         window = self.config.windows[stream]
         path = session.path
         launcher = steps[path[:-1], path[-1][0]] if path else None
-        previous = None
+        previous = launcher
         for turn_id, turn in enumerate(session.turns):
             for i, r in enumerate(turn.requests):
                 rid = f"r{len(self.requests)}"
@@ -37,23 +36,15 @@ class _Builder:
                     scope += (self.sid,)
                 elif self.config.sharing == "disabled":
                     scope += (rid,)
-                external = i == 0 and (
-                    turn.history_gap or self.config.user_turns == "external"
-                )
-                deps, clipped = dependencies(
-                    r.start_ms, None if external else previous, launcher
-                )
-                release = None if deps else arrival
-                # Preserve the external clock but never overtake a serial turn.
-                if external and previous is not None and r.start_ms >= previous[1]:
-                    deps[previous[0]] = 0
+                # Only a child launch can overlap its predecessor in the trace.
+                gap = r.start_ms - previous[1] if previous else 0
                 req = ReplayRequest(
                     request_id=rid,
                     session_id=self.sid,
                     turn_id=turn_id,
                     arrival_ms=arrival,
-                    release_ms=release,
-                    dependencies=deps,
+                    predecessor_id=previous[0] if previous else None,
+                    gap_ms=max(0, gap),
                     input_len=r.input_len,
                     output_len=r.output_len,
                     block_size=session.block_size,
@@ -84,7 +75,7 @@ class _Builder:
                     prefix_origin=session.prefix_origin,
                     history_gap=turn.history_gap and not i,
                     censored=turn.requests[-1].tool_count > 0,
-                    launch_clipped=clipped,
+                    launch_clipped=gap < 0,
                 )
 
     def build(self, counts: Counter) -> ReplayPlan:
@@ -92,8 +83,6 @@ class _Builder:
         shift = max(0, -min(r.arrival_ms for r in self.requests))
         for r in self.requests:
             r.arrival_ms += shift
-            if r.release_ms is not None:
-                r.release_ms += shift
         self.requests.sort(key=lambda r: r.arrival_ms)
         labels = self.labels.values()
         measured = Counter(x.stream for x in labels if x.phase == "measure")
@@ -106,7 +95,7 @@ class _Builder:
             "sessions": self.sid,
             "requests": len(self.requests),
             "turns": len({(r.session_id, r.turn_id) for r in self.requests}),
-            "edges": sum(len(r.dependencies) for r in self.requests),
+            "edges": sum(r.predecessor_id is not None for r in self.requests),
             "phases": dict(Counter(x.phase for x in labels)),
             "history_gaps": sum(x.history_gap for x in labels),
             "clipped_launches": sum(x.launch_clipped for x in labels),

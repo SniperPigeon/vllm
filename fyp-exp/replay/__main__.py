@@ -14,7 +14,7 @@ def main():
     commands = parser.add_subparsers(dest="backend", required=True)
     cache = commands.add_parser("cache", help="Replay fixed source intervals")
     scheduler = commands.add_parser(
-        "scheduler", help="Simulate synchronous vLLM batches"
+        "scheduler", help="Simulate concurrent sessions with sequential requests"
     )
     for sub in (cache, scheduler):
         sub.add_argument("--plan", type=Path, required=True)
@@ -26,12 +26,6 @@ def main():
             help="Usable KV token positions, rounded down to whole blocks",
         )
         sub.add_argument("--out", type=Path, required=True)
-    scheduler.add_argument(
-        "--mode",
-        choices=("open", "closed"),
-        default="closed",
-        help="Respect plan dependencies (default) or force source arrivals (open)",
-    )
     scheduler.add_argument(
         "--step-ms",
         type=float,
@@ -65,7 +59,6 @@ def main():
                 step_ms=args.step_ms,
                 prefill_alpha=args.prefill_alpha,
                 prefill_beta=args.prefill_beta,
-                mode=args.mode,
                 max_num_batched_tokens=args.max_num_batched_tokens,
                 max_num_seqs=args.max_num_seqs,
             )

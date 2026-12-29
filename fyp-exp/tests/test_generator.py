@@ -5,7 +5,6 @@ from graphlib import CycleError
 
 import pytest
 from workload import WorkloadRequest, WorkloadSession
-from workload.dependencies import ready_ms
 from workload.generator import generate_plan
 from workload.plan import PlanConfig, ReplayPlan, TokenConfig, Window
 from workload.tokens import TokenMapper
@@ -64,47 +63,23 @@ def chain():
     )
 
 
-def test_two_clocks_share_one_plan_and_only_charge_one_tool_gap(cfg, chain):
+def test_tool_and_think_times_keep_their_source_gaps(cfg, chain):
     first, tool, user = generate_plan([chain], cfg).requests
-    assert first.release_ms == first.arrival_ms == 0
-    gap = chain.requests[1].start_ms - chain.requests[0].end_ms
-    assert tool.dependencies == {first.request_id: gap}
-    assert tool.release_ms is None
-    assert ready_ms(tool, "closed", {}) is None
-    assert ready_ms(tool, "open", {}) == tool.arrival_ms
-    for finish in [first.source_duration_ms / 2, first.source_duration_ms * 2]:
-        done = {first.request_id: finish}
-        assert ready_ms(tool, "closed", done) == finish + gap
-        assert ready_ms(user, "closed", done) is None
-    assert user.release_ms == user.arrival_ms
-    assert user.dependencies == {tool.request_id: 0}
-    for finish in (user.arrival_ms - 1, user.arrival_ms + 1):
-        done = {tool.request_id: finish}
-        assert ready_ms(user, "closed", done) == max(user.arrival_ms, finish)
-        assert ready_ms(user, "open", done) == user.arrival_ms
-    sequential = generate_plan([chain], replace(cfg, user_turns="sequential"))
-    last = sequential.requests[-1]
-    think = chain.requests[-1].start_ms - chain.requests[-2].end_ms
-    assert last.release_ms is None and last.dependencies == {tool.request_id: think}
+    assert first.predecessor_id is None and first.arrival_ms == 0
+    assert tool.predecessor_id == first.request_id
+    assert tool.gap_ms == chain.requests[1].start_ms - chain.requests[0].end_ms
+    assert user.predecessor_id == tool.request_id
+    assert user.gap_ms == chain.requests[2].start_ms - chain.requests[1].end_ms
 
 
-def test_external_keeps_source_overlap_but_orders_touching_turns(cfg):
-    a = request(0, 100)
-    overlap = request(1, a.end_ms - 1, turn=1)
-    next_turn = request(2, overlap.end_ms, turn=2)
-    _, b, c = generate_plan([root(a, overlap, next_turn)], cfg).requests
-    assert ready_ms(b, "closed", {}) == b.arrival_ms
-    assert c.dependencies == {b.request_id: 0}
-    assert c.release_ms == c.arrival_ms
-
-
-def test_release_and_multiple_predecessors_are_all_lower_bounds(cfg, chain):
-    a, b, c = generate_plan([chain], cfg).requests
-    join = replace(c, dependencies={a.request_id: 9, b.request_id: 4})
-    assert ready_ms(join, "closed", {a.request_id: 50}) is None
-    for x, y in [(2, 4), (40, 7), (1, 50)]:
-        expected = max(join.release_ms, x + 9, y + 4)
-        assert ready_ms(join, "closed", {a.request_id: x, b.request_id: y}) == expected
+def test_overlapping_turn_is_rejected_and_touching_turn_waits_for_completion(cfg):
+    first = request(0, 100)
+    overlap = request(1, first.end_ms - 1, turn=1)
+    next_turn = request(2, first.end_ms, turn=2)
+    plan = generate_plan([root(first, overlap, next_turn)], cfg)
+    a, b = plan.requests
+    assert plan.summary["selection"]["overlapping_user_turn"] == 1
+    assert b.predecessor_id == a.request_id and b.gap_ms == 0
 
 
 @pytest.mark.parametrize(
@@ -121,7 +96,7 @@ def test_release_and_multiple_predecessors_are_all_lower_bounds(cfg, chain):
         {"step": 3},
     ],
 )
-def test_gap_keeps_external_time_and_waits_only_for_last_kept_turn(cfg, chain, bad):
+def test_filtered_turn_keeps_elapsed_gap_between_retained_requests(cfg, chain, bad):
     earlier = request(0, 100, turn=-1)
     first, second, last = chain.requests
     history = root(
@@ -130,11 +105,10 @@ def test_gap_keeps_external_time_and_waits_only_for_last_kept_turn(cfg, chain, b
         replace(replace(second, step=2), **bad),
         replace(last, step=3),
     )
-    plan = generate_plan([history], replace(cfg, user_turns="sequential"))
+    plan = generate_plan([history], cfg)
     a, b = plan.requests
-    assert b.release_ms == b.arrival_ms
-    assert b.dependencies == {a.request_id: 0}
-    assert ready_ms(b, "closed", {a.request_id: b.arrival_ms + 1}) == b.arrival_ms + 1
+    assert b.predecessor_id == a.request_id
+    assert b.gap_ms == last.start_ms - earlier.end_ms
     assert plan.labels[b.request_id].history_gap and a.session_id == b.session_id
     with pytest.raises(ValueError, match="eligible"):
         generate_plan([history], replace(cfg, whole_session=True))
@@ -189,8 +163,10 @@ def test_window_multiplex_preserves_gaps_and_separates_copies(cfg, chain):
     for a, b in zip(*streams, strict=True):
         assert b.arrival_ms - a.arrival_ms == config.windows[1].offset_ms
         assert a.session_id != b.session_id and a.mapping_scope != b.mapping_scope
-        assert list(a.dependencies.values()) == list(b.dependencies.values())
-        assert a.dependencies.keys().isdisjoint(b.dependencies)
+        assert a.gap_ms == b.gap_ms
+        if a.predecessor_id is not None:
+            assert plan.labels[a.predecessor_id].stream == 0
+            assert plan.labels[b.predecessor_id].stream == 1
 
 
 @pytest.mark.parametrize("sharing", [None, "session", "pool", "disabled"])
@@ -240,11 +216,12 @@ def test_independent_children_keep_their_launchers_and_do_not_gate_parent(cfg, c
     assert [labels[r.request_id].depth for r in children] == [1, 2, 1]
     for r in children:
         label = labels[r.request_id]
-        assert set(r.dependencies) == {label.launcher}
-    assert children[0].dependencies == {parents[0].request_id: 0}
-    assert labels[children[0].request_id].launch_clipped
-    assert children[1].dependencies == {children[0].request_id: 109 - child.end_ms}
-    assert children[-1].dependencies == {parents[0].request_id: 115 - launch.end_ms}
+        assert r.predecessor_id == label.launcher
+    assert children[0].predecessor_id == parents[0].request_id
+    assert children[0].gap_ms == 0 and labels[children[0].request_id].launch_clipped
+    assert children[1].predecessor_id == children[0].request_id
+    assert children[1].gap_ms == 109 - child.end_ms
+    assert children[-1].gap_ms == 115 - launch.end_ms
 
 
 def test_plan_round_trip_is_reproducible_and_labels_stay_offline(cfg, chain, tmp_path):
@@ -258,7 +235,7 @@ def test_plan_round_trip_is_reproducible_and_labels_stay_offline(cfg, chain, tmp
     assert all(not hasattr(r, "finish_reason") for r in plan.requests)
     with pytest.raises(FileExistsError):
         plan.save(p)
-    plan.requests[0].dependencies = {plan.requests[1].request_id: 0}
+    plan.requests[0].predecessor_id = plan.requests[1].request_id
     with pytest.raises(CycleError):
         plan.validate()
 
@@ -269,6 +246,7 @@ def test_filtered_launcher_does_not_leave_an_orphan_child(cfg, chain):
     first.output_len = cfg.max_model_len
     plan = generate_plan([chain], replace(cfg, subagents="independent"))
     (remaining,) = plan.requests
+    assert remaining.predecessor_id is None
     assert remaining.arrival_ms == user.start_ms - cfg.windows[0].start_ms
     assert plan.labels[remaining.request_id].history_gap
     assert plan.summary["selection"]["unselected_parent"] == 1

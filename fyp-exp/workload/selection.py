@@ -112,8 +112,6 @@ def select_tree(
             if (
                 not reason
                 and turns
-                and not gap
-                and config.user_turns == "sequential"
                 and rows[0].start_ms < turns[-1].requests[-1].end_ms
             ):
                 reason = "overlapping_user_turn"
