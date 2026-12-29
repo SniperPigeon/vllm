@@ -87,9 +87,10 @@ def run_sweep(
     if scheduling is not None:
         from .scheduler import simulate_scheduler
 
+        priced = scheduling.prefill_alpha or scheduling.prefill_beta
         backend = {
             "backend": "scheduler",
-            "clock": "fixed_step",
+            "clock": "prefill_cost" if priced else "fixed_step",
             "scheduling": scheduling,
         }
     output.parent.mkdir(parents=True, exist_ok=True)

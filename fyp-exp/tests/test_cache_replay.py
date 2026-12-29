@@ -313,3 +313,49 @@ def test_scheduled_sweep_reports_infeasible_and_is_reproducible(tmp_path):
     assert second["chunked_requests"] == 1
     with pytest.raises(ValueError, match="step_ms"):
         replace(options, step_ms=0)
+
+
+@pytest.mark.parametrize("budget", [10, 64])
+def test_prefill_cost_charges_only_executed_input_at_its_depth(budget):
+    plan = make_plan((0, 1, [1, 2], 1), (500, 501, [1, 2, 3, 4], 3))
+    options = ScheduleOptions(
+        step_ms=1, max_num_batched_tokens=budget, prefill_alpha=0.5, prefill_beta=0.125
+    )
+    run = simulate_scheduler(plan, plan.requests[1].input_len * 2, options)
+    cold, warm = run.rows
+    assert warm["hit"] == cold["input_len"]
+    for r in run.rows:
+        start, end = r["hit"], r["input_len"]
+        work = end - start
+        extra = (
+            options.prefill_alpha * work
+            + options.prefill_beta * (end**2 - start**2) / 2
+        )
+        assert r["first_token_ms"] - r["admit_ms"] == (
+            math.ceil(work / budget) * options.step_ms + extra
+        )
+        assert (
+            r["finish_ms"] - r["first_token_ms"]
+            == (r["output_len"] - 1) * options.step_ms
+        )
+
+
+def test_prefill_cost_is_shared_by_entire_batch(tmp_path):
+    plan = make_plan((0, 1, [1], 2), (0, 1, [2, 3], 1), (1, 2, [4], 1))
+    options = ScheduleOptions(step_ms=1, prefill_alpha=0.25)
+    capacity = sum(r.input_len + r.block_size for r in plan.requests)
+    run = simulate_scheduler(plan, capacity, options)
+    a, b, c = run.rows
+    start = options.step_ms + (a["input_len"] + b["input_len"]) * options.prefill_alpha
+    assert a["first_token_ms"] == b["finish_ms"] == c["admit_ms"] == start
+    assert (
+        a["finish_ms"]
+        == c["finish_ms"]
+        == (start + options.step_ms + c["input_len"] * options.prefill_alpha)
+    )
+    report = run_sweep(plan, [capacity], tmp_path / "sweep", scheduling=options)
+    assert report["clock"] == "prefill_cost"
+    summary = report["runs"][0]
+    assert summary["prefill_batches"] == summary["steps"] == 2
+    assert summary["prefill_steps"] == len(plan.requests)
+    assert summary["mixed_steps"] == 1

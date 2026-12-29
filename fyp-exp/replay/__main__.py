@@ -36,7 +36,19 @@ def main():
         "--step-ms",
         type=float,
         required=True,
-        help="Virtual milliseconds per batch, not measured GPU time",
+        help="Base virtual milliseconds per batch, not measured GPU time",
+    )
+    scheduler.add_argument(
+        "--prefill-alpha",
+        type=float,
+        default=0.0,
+        help="Extra milliseconds per computed prompt token",
+    )
+    scheduler.add_argument(
+        "--prefill-beta",
+        type=float,
+        default=0.0,
+        help="Extra milliseconds per computed prompt token per unit of context depth",
     )
     scheduler.add_argument("--max-num-batched-tokens", type=int, default=2048)
     scheduler.add_argument("--max-num-seqs", type=int, default=4)
@@ -51,6 +63,8 @@ def main():
 
             options = ScheduleOptions(
                 step_ms=args.step_ms,
+                prefill_alpha=args.prefill_alpha,
+                prefill_beta=args.prefill_beta,
                 mode=args.mode,
                 max_num_batched_tokens=args.max_num_batched_tokens,
                 max_num_seqs=args.max_num_seqs,

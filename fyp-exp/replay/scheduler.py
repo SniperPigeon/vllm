@@ -31,10 +31,15 @@ class ScheduleOptions:
     max_num_batched_tokens: int = 2048
     max_num_seqs: int = 4
     mode: Literal["open", "closed"] = "closed"
+    prefill_alpha: float = 0.0
+    prefill_beta: float = 0.0
 
     def __post_init__(self):
         if not math.isfinite(self.step_ms) or self.step_ms <= 0:
             raise ValueError("step_ms must be finite and positive")
+        for cost in (self.prefill_alpha, self.prefill_beta):
+            if not math.isfinite(cost) or cost < 0:
+                raise ValueError("Prefill costs must be finite and nonnegative")
         if not 0 < self.max_num_seqs <= self.max_num_batched_tokens:
             raise ValueError("Expected 0 < max_num_seqs <= max_num_batched_tokens")
         if self.mode not in ("open", "closed"):
@@ -126,6 +131,22 @@ class _Progress:
         )
 
 
+def _prefill_work(
+    scheduled: dict[str, int], active: dict[str, _Progress]
+) -> tuple[int, float]:
+    """Count executed prompt positions and integrate their context depth."""
+    tokens = twice_depth = 0
+    for rid, count in scheduled.items():
+        req = active[rid].request
+        end = req.num_computed_tokens
+        start = end - count
+        stop = min(end, req.num_prompt_tokens)
+        if start < stop:
+            tokens += stop - start
+            twice_depth += (stop - start) * (start + stop)
+    return tokens, twice_depth / 2
+
+
 def simulate_scheduler(
     plan: ReplayPlan, capacity_tokens: int, options: ScheduleOptions
 ) -> CacheResult:
@@ -178,7 +199,8 @@ def _run(
     active: dict[str, _Progress] = {}
     rows = []
     now = 0.0
-    steps = peak = mixed = max_batch = 0
+    steps = peak = mixed = max_batch = prefill_batches = 0
+    extra_prefill_ms = 0.0
     while queue.next_ms is not None or active:
         if not active and queue.next_ms is not None:
             now = max(now, queue.next_ms)
@@ -230,7 +252,11 @@ def _run(
         max_batch = max(max_batch, batch.total_num_scheduled_tokens)
         used = (capacity_tokens // size - pool.get_num_free_blocks()) * size
         peak = max(peak, used)
-        finish = now + options.step_ms
+        tokens, depth = _prefill_work(batch.num_scheduled_tokens, active)
+        prefill_batches += int(tokens > 0)
+        extra = options.prefill_alpha * tokens + options.prefill_beta * depth
+        extra_prefill_ms += extra
+        finish = now + options.step_ms + extra
         if not math.isfinite(finish) or finish <= now:
             raise ValueError("step_ms cannot advance this virtual clock")
         ids = list(batch.num_scheduled_tokens)
@@ -266,6 +292,8 @@ def _run(
             "steps": steps,
             "active_peak": peak,
             "mixed_steps": mixed,
+            "prefill_batches": prefill_batches,
+            "extra_prefill_ms": extra_prefill_ms,
             "max_batch_tokens": max_batch,
         },
     )
