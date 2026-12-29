@@ -18,6 +18,16 @@ if TYPE_CHECKING:
     from .scheduler import ScheduleOptions
 
 
+def _percentile(values, p: int):
+    """Nearest rank on ascending values, including zeros."""
+    return values[(p * len(values) - 1) // 100] if values else None
+
+
+def _worst_1pct_avg(values: list[int]) -> float | None:
+    count = (len(values) + 99) // 100
+    return sum(values[-count:]) / count if count else None
+
+
 def summarize(result: CacheResult) -> dict:
     size = result.block_size
     summary = {
@@ -29,20 +39,22 @@ def summarize(result: CacheResult) -> dict:
         return {**summary, "status": "infeasible", **result.failure}
 
     measured = [r for r in result.rows if r["phase"] == "measure"]
-    loss = sorted(
-        (r["history_loss"] for r in measured if r["trigger"] == "tool"), reverse=True
-    )
-    worst = (len(loss) + 99) // 100
+    history = sorted(r["history_loss"] for r in measured)
+    tool = sorted(r["history_loss"] for r in measured if r["trigger"] == "tool")
     if result.scheduler_stats is None:
         summary["active_peak"] = max(r["active_tokens"] for r in result.rows)
         summary["evicted_blocks"] = sum(r["evicted_blocks"] for r in measured)
     else:
         summary.update(result.scheduler_stats)
+        ttft = sorted(r["first_token_ms"] - r["arrival_ms"] for r in measured)
+        for p in (50, 95, 99):
+            summary[f"ttft_p{p}_ms"] = _percentile(ttft, p)
         summary["preempted_requests"] = sum(r["preemptions"] > 0 for r in measured)
         summary["chunked_requests"] = sum(r["partial_prefills"] > 0 for r in measured)
         for key in (
             "prefill_steps",
             "prompt_work",
+            "attention_work",
             "decode_work",
             "preemptions",
             "resumes",
@@ -58,16 +70,17 @@ def summarize(result: CacheResult) -> dict:
         "status": "ok",
         "measured": len(measured),
         "all_measured_hits": sum(r["hit"] for r in measured),
-        "history_loss": sum(r["history_loss"] for r in measured),
+        "history_loss": sum(history),
+        "history_loss_p99": _percentile(history, 99),
+        "history_worst_1pct_avg": _worst_1pct_avg(history),
         "initial_prefill": sum(r["initial_prefill"] for r in measured),
-        "tool_returns": len(loss),
+        "tool_returns": len(tool),
         "tool_eligible": sum(r["eligible"] for r in measured if r["trigger"] == "tool"),
-        "tool_loss": sum(loss),
-        "tool_nonzero": sum(v > 0 for v in loss),
-        "tool_ge32k": sum(v >= 32768 for v in loss),
-        # Nearest-rank P99 in descending order, including zero losses.
-        "tool_loss_p99": loss[len(loss) // 100] if loss else None,
-        "worst_1pct_avg": sum(loss[:worst]) / worst if worst else None,
+        "tool_loss": sum(tool),
+        "tool_nonzero": sum(v > 0 for v in tool),
+        "tool_ge32k": sum(v >= 32768 for v in tool),
+        "tool_loss_p99": _percentile(tool, 99),
+        "worst_1pct_avg": _worst_1pct_avg(tool),
     }
 
 

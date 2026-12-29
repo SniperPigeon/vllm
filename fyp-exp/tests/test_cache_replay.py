@@ -95,13 +95,14 @@ def test_domain_branch_identity_and_last_block_limit():
     assert simulate(isolated, 5 * size).rows[-1]["eligible"] == 0
 
 
-def test_lru_reclaims_suffix_and_infinite_reference_survives_eviction():
+@pytest.mark.parametrize("trigger", ["user", "tool"])
+def test_lru_reclaims_suffix_and_infinite_reference_survives_eviction(trigger):
     plan = make_plan(
         (0, 1, [1, 2, 3], 1), (1, 2, [4, 5, 6], 1), (2, 3, [1, 2, 3, 7], 1)
     )
     size = plan.requests[0].block_size
     rid = plan.requests[-1].request_id
-    plan.labels[rid] = replace(plan.labels[rid], trigger="tool")
+    plan.labels[rid] = replace(plan.labels[rid], trigger=trigger)
     result = simulate(plan, 4 * size)
     first, competing, back = result.rows
     assert competing["evicted_blocks"] == 2
@@ -110,7 +111,12 @@ def test_lru_reclaims_suffix_and_infinite_reference_survives_eviction():
     assert back["history_loss"] == competing["evicted_blocks"] * size
     assert back["initial_prefill"] == back["history_loss"] + size
     summary = summarize(result)
-    assert summary["tool_loss_p99"] == summary["worst_1pct_avg"] == back["history_loss"]
+    assert (
+        summary["history_loss"] == summary["history_loss_p99"] == back["history_loss"]
+    )
+    assert summary["history_worst_1pct_avg"] == back["history_loss"]
+    tool_loss = back["history_loss"] if trigger == "tool" else None
+    assert summary["tool_loss_p99"] == summary["worst_1pct_avg"] == tool_loss
 
 
 def test_last_sample_and_uncached_tail_slot_have_different_lifetimes():
@@ -351,6 +357,7 @@ def test_prefill_cost_charges_only_executed_input_at_its_depth(budget):
     run = simulate_scheduler(plan, plan.requests[1].input_len * 2, options)
     cold, warm = run.rows
     assert warm["hit"] == cold["input_len"]
+    assert summarize(run)["attention_work"] == warm["input_len"] ** 2 / 2
     for r in run.rows:
         start, end = r["hit"], r["input_len"]
         work = end - start
@@ -386,3 +393,18 @@ def test_prefill_cost_is_shared_by_entire_batch(tmp_path):
     assert summary["prefill_batches"] == summary["steps"] == 2
     assert summary["prefill_steps"] == len(plan.requests)
     assert summary["mixed_steps"] == 1
+
+
+def test_scheduler_summary_includes_queueing_and_only_measured_prefill():
+    plan = make_plan((0, 1, [1], 3), (1, 2, [2, 3], 1), (2, 3, [4], 1))
+    first, measured, last = plan.requests
+    plan.labels[first.request_id].phase = "warmup"
+    plan.labels[last.request_id].phase = "drain"
+    options = ScheduleOptions(step_ms=1, max_num_seqs=1)
+    run = simulate_scheduler(plan, measured.input_len, options)
+    row = run.rows[1]
+    assert row["wait_ms"] > 0
+    summary = summarize(run)
+    for p in (50, 95, 99):
+        assert summary[f"ttft_p{p}_ms"] == row["first_token_ms"] - row["arrival_ms"]
+    assert summary["attention_work"] == measured.input_len**2 / 2

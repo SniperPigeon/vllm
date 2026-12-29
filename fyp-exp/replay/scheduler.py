@@ -84,7 +84,6 @@ class _Progress:
         if start < length:
             row["prefill_steps"] += 1
             row["partial_prefills"] += int(end < length)
-            row["prompt_work"] += min(end, length) - start
             seen.update(req.block_hashes[start // size : min(end, length) // size])
         row["decode_work"] += max(0, end - max(start, length))
 
@@ -127,20 +126,25 @@ class _Progress:
         )
 
 
-def _prefill_work(
+def _record_prefill_work(
     scheduled: dict[str, int], active: dict[str, _Progress]
 ) -> tuple[int, float]:
     """Count executed prompt positions and integrate their context depth."""
-    tokens = twice_depth = 0
+    tokens = 0
+    depth = 0.0
     for rid, count in scheduled.items():
-        req = active[rid].request
+        state = active[rid]
+        req = state.request
         end = req.num_computed_tokens
         start = end - count
         stop = min(end, req.num_prompt_tokens)
         if start < stop:
+            work = (stop - start) * (start + stop) / 2
+            state.row["prompt_work"] += stop - start
+            state.row["attention_work"] += work
             tokens += stop - start
-            twice_depth += (stop - start) * (start + stop)
-    return tokens, twice_depth / 2
+            depth += work
+    return tokens, depth
 
 
 def simulate_scheduler(
@@ -230,6 +234,7 @@ def _run(
                 preemption_restore=0,
                 resume_wait_ms=0.0,
                 prompt_work=0,
+                attention_work=0.0,
                 decode_work=0,
                 preemptions=0,
                 resumes=0,
@@ -248,7 +253,7 @@ def _run(
         max_batch = max(max_batch, batch.total_num_scheduled_tokens)
         used = (capacity_tokens // size - pool.get_num_free_blocks()) * size
         peak = max(peak, used)
-        tokens, depth = _prefill_work(batch.num_scheduled_tokens, active)
+        tokens, depth = _record_prefill_work(batch.num_scheduled_tokens, active)
         prefill_batches += int(tokens > 0)
         extra = options.prefill_alpha * tokens + options.prefill_beta * depth
         extra_prefill_ms += extra
