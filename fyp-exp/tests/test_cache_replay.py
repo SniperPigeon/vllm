@@ -183,7 +183,7 @@ def test_no_returns_and_invalid_intervals(tmp_path):
     assert not (tmp_path / "out").exists()
 
 
-@pytest.mark.parametrize("policy", ["lru", "rr"])
+@pytest.mark.parametrize("policy", ["lru", "rr", "tiered_rr"])
 @pytest.mark.parametrize("scheduled", [False, True])
 def test_decode_growth_and_bulk_reservation_evict_the_same_suffix(
     policy, scheduled, tmp_path
@@ -195,11 +195,13 @@ def test_decode_growth_and_bulk_reservation_evict_the_same_suffix(
     decode = quantum * size + 2
     pressure = 1 + math.ceil((decode - 1) / size)
     first = [1] * length
+    # Only the first history is over 30 seconds old during the pressure request.
+    start = 31_000
     plan = make_plan(
         (0, 1, first, 1),
-        (100, 101, [2] * length, 1),
-        (200, 201, [3], decode),
-        (200 + decode, 201 + decode, first + [4], 1),
+        (start - 100, start - 99, [2] * length, 1),
+        (start, start + 1, [3], decode),
+        (start + decode, start + decode + 1, first + [4], 1),
         size=size,
     )
     options = ScheduleOptions(step_ms=1, max_num_batched_tokens=2 * size)

@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING
 import msgspec
 from workload.plan import ReplayPlan
 
+from vllm.v1.core.eviction import TieredRoundRobin
+
 from .cache import CacheResult, simulate
 
 if TYPE_CHECKING:
@@ -132,6 +134,8 @@ def run_sweep(
             "shift_ms": plan.shift_ms,
             "runs": runs,
         }
+        if eviction_policy == "tiered_rr":
+            report["idle_threshold_s"] = TieredRoundRobin.idle_threshold_s
         encoded = msgspec.json.encode(report)
         (path / "summary.json").write_bytes(msgspec.json.format(encoded))
         path.rename(output)

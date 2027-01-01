@@ -18,7 +18,9 @@ def main():
     )
     for sub in (cache, scheduler):
         sub.add_argument("--plan", type=Path, required=True)
-        sub.add_argument("--eviction-policy", choices=["lru", "rr"], default="lru")
+        sub.add_argument(
+            "--eviction-policy", choices=["lru", "rr", "tiered_rr"], default="lru"
+        )
         sub.add_argument(
             "--capacities",
             type=int,
