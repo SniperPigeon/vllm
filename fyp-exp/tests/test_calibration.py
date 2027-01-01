@@ -5,7 +5,7 @@ import json
 from zipfile import ZipFile
 
 import pytest
-from calibration import BLOCK, BLOCKS, BUDGET, MAX_LEN, SEQS
+from calibration import BLOCK, BLOCKS, BUDGET, MAX_LEN, SEQS, round2
 from calibration.__main__ import export, plan, save
 from calibration.cases import design
 from calibration.fit import fit, predict, train
@@ -66,25 +66,25 @@ def test_recover_distinct_depth_costs_on_unseen_prefixes(cost):
                 assert pred["sum_c"] == pytest.approx(r["actual_ms"])
 
 
+def measurement(name, shape, us, count):
+    requests = [{"chunked": False, "num_draft_tokens": 0, **r} for r in shape]
+    rank = dict(
+        finite=True,
+        timing_scope="target_and_sampler",
+        num_tokens_after_padding=sum(r["query_len"] for r in requests),
+        latency_us=dict(count=count, samples_us=[us] * count, sample_spread_pct=0),
+    )
+    return dict(case=name, requests=requests, median_us=us, ranks=[rank])
+
+
 def synthetic_forward(out):
     plan(out, quick=True)
     manifest = json.loads((out / "manifest.json").read_text())
     count = manifest["iters"] * manifest["samples"]
-    results = []
-    for shape in design(True):
-        us = latency_ms(shape) * 1000
-        requests = [
-            {"chunked": False, "num_draft_tokens": 0, **r} for r in shape.requests()
-        ]
-        rank = dict(
-            finite=True,
-            timing_scope="target_and_sampler",
-            num_tokens_after_padding=sum(r["query_len"] for r in requests),
-            latency_us=dict(count=count, samples_us=[us] * count, sample_spread_pct=0),
-        )
-        results.append(
-            dict(case=shape.name, requests=requests, median_us=us, ranks=[rank])
-        )
+    results = [
+        measurement(r.name, r.requests(), latency_ms(r) * 1000, count)
+        for r in design(True)
+    ]
     save(out / "forward.json", results)
     return results
 
@@ -139,3 +139,59 @@ def test_reject_changed_shape_or_missing_replays(tmp_path):
     save(tmp_path / "forward.json", results)
     with pytest.raises(ValueError, match="Invalid forward"):
         fit(tmp_path)
+
+
+def test_round2_preserves_frozen_predictions_and_scores_groups_separately(tmp_path):
+    out = tmp_path / "round2"
+    out.mkdir()
+    total = round2.plan(out)
+    save(out / "environment.json", {})
+    frozen = (out / "frozen.csv").read_bytes()
+    with (out / "frozen.csv").open() as f:
+        inputs = {row["case"]: row for row in csv.DictReader(f)}
+    cases = json.loads((out / "shapes.json").read_text())["cases"]
+    cfg = json.loads((out / "manifest.json").read_text())
+    assert total == len(cases) == len(inputs)
+    results = []
+    for case in cases:
+        name, requests = case["name"], case["requests"]
+        row = inputs[name]
+        if row["group"] == "full":
+            assert sum(r["query_len"] for r in requests) == BUDGET
+        if row["group"] == "decode":
+            assert len({row[m] for m in round2.MODELS}) == 1
+        results.append(
+            measurement(
+                name,
+                requests,
+                float(row["hinge_gap"]) * 1000,
+                cfg["iters"] * cfg["samples"],
+            )
+        )
+    save(out / "forward.json", results[::-1])
+    round2.score(out)
+    with ZipFile(tmp_path / "round2.zip") as z:
+        assert z.read("round2/frozen.csv") == frozen
+        observed = list(
+            csv.DictReader(z.read("round2/observed.csv").decode().splitlines())
+        )
+        scores = list(
+            csv.DictReader(z.read("round2/comparison.csv").decode().splitlines())
+        )
+    assert len(observed) == total
+    assert all(abs(float(r["hinge_gap_err_ms"])) < 1e-9 for r in observed)
+    assert {(r["group"], r["model"]) for r in scores} == {
+        (group, model) for group in round2.GROUPS for model in round2.MODELS
+    }
+    for r in scores:
+        assert int(r["n"]) == sum(x["group"] == r["group"] for x in inputs.values())
+
+    save(out / "forward.json", results[:-1])
+    with pytest.raises(ValueError, match="Missing"):
+        round2.score(out)
+    save(out / "forward.json", results)
+    first = next(iter(inputs.values()))
+    old = first["hinge_gap"].encode()
+    (out / "frozen.csv").write_bytes(frozen.replace(old, b"0", 1))
+    with pytest.raises(ValueError, match="Frozen input"):
+        round2.score(out)

@@ -45,4 +45,8 @@ if [[ ! -x "$venv/bin/python" ]]; then
     echo "Run bash fyp-exp/calibrate.sh setup first." >&2
     exit 1
 fi
+if [[ ${1:-} == round2 ]]; then
+    shift
+    exec "$venv/bin/python" -m calibration.round2 "$@"
+fi
 exec "$venv/bin/python" -m calibration "$@"
