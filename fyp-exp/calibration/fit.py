@@ -21,26 +21,24 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
-def read_forward(out: Path, manifest: dict):
+def read_measurements(out: Path, manifest: dict, expected_cases: dict):
+    """Match native results by name and verify shape and timing scope."""
     results = json.loads((out / "forward.json").read_text())
     by_name = {r["case"]: r for r in results}
-    cases = design(manifest["quick"])
-    if {r.name: r.split for r in cases} != manifest["split"]:
-        raise ValueError("Sampling design differs from the recorded split")
-    if len(results) != len(cases) or set(by_name) != {r.name for r in cases}:
+    if len(results) != len(expected_cases) or set(by_name) != set(expected_cases):
         raise ValueError("Missing, duplicate or unexpected forward cases")
-    rows = []
-    for case in cases:
-        record = by_name[case.name]
+    rows = {}
+    for name, expected_requests in expected_cases.items():
+        record = by_name[name]
         requests = record["requests"]
-        if len(requests) != len(case.requests()) or any(
+        if len(requests) != len(expected_requests) or any(
             actual["kv_len"] != expected["kv_len"]
             or actual["query_len"] != expected["query_len"]
             or actual["chunked"] != expected.get("chunked", False)
             or actual["num_draft_tokens"]
-            for actual, expected in zip(requests, case.requests())
+            for actual, expected in zip(requests, expected_requests)
         ):
-            raise ValueError(f"Unexpected shape for {case.name}")
+            raise ValueError(f"Unexpected shape for {name}")
         (rank,) = record["ranks"]
         latency = rank["latency_us"]
         samples = np.asarray(latency["samples_us"])
@@ -53,19 +51,32 @@ def read_forward(out: Path, manifest: dict):
             or not np.all(np.isfinite(samples) & (samples > 0))
             or not math.isclose(np.median(samples), record["median_us"], abs_tol=0.01)
         ):
-            raise ValueError(f"Invalid forward results for {case.name}")
-        rows.append(
-            dict(
-                case=case.name,
-                split=case.split,
-                kind=case.kind,
-                **case.features(),
-                actual_ms=record["median_us"] / 1000,
-                spread_pct=latency["sample_spread_pct"],
-                padded=rank["num_tokens_after_padding"],
-            )
+            raise ValueError(f"Invalid forward results for {name}")
+        rows[name] = dict(
+            actual_ms=record["median_us"] / 1000,
+            spread_pct=latency["sample_spread_pct"],
+            padded=rank["num_tokens_after_padding"],
         )
     return rows
+
+
+def read_forward(out: Path, manifest: dict):
+    cases = design(manifest["quick"])
+    if {r.name: r.split for r in cases} != manifest["split"]:
+        raise ValueError("Sampling design differs from the recorded split")
+    measurements = read_measurements(
+        out, manifest, {r.name: r.requests() for r in cases}
+    )
+    return [
+        dict(
+            case=r.name,
+            split=r.split,
+            kind=r.kind,
+            **r.features(),
+            **measurements[r.name],
+        )
+        for r in cases
+    ]
 
 
 def features(row):
