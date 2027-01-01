@@ -25,15 +25,17 @@ if [[ ${1:-} == setup ]]; then
     if [[ ${TMPDIR:-} == /workspace || ${TMPDIR:-} == /workspace/* ]]; then
         export TMPDIR=/tmp
     fi
-    echo "Installing into $venv with uv cache $(uv cache dir)"
+    echo "[1/3] Installing into $venv with uv cache $(uv cache dir)"
     if [[ ! -x "$venv/bin/python" ]]; then
         uv venv "$venv" --python 3.12
     fi
     # The calibration branch has no vLLM patches. Use the matching release wheel.
     # FlashInfer uses python -m pip download to select the visible GPU's provider.
     uv pip install --python "$venv/bin/python" 'vllm==0.35.0' scipy pip --torch-backend=auto
+    echo "[2/3] Downloading FlashInfer kernels for visible GPUs"
     VIRTUAL_ENV="$venv" PATH="$venv/bin:$PATH" FLASHINFER_DISABLE_VERSION_CHECK=1 \
         "$venv/bin/python" -m flashinfer download-kernels --mode minimal
+    echo "[3/3] Downloading Qwen3 weights"
     exec "$venv/bin/python" -m calibration download
 fi
 

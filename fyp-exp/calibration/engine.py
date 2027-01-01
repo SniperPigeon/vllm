@@ -10,6 +10,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 
+from tqdm import tqdm
+
 from vllm import SamplingParams
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.inputs import tokens_input
@@ -171,6 +173,9 @@ async def requests(engine, cpu, quick):
             )
         )
 
+        bar.set_postfix_str(name, refresh=False)
+        bar.update()
+
     async def wave(label, phase, lengths, n):
         # Long prompts keep prefilling while shorter ones begin to decode.
         await asyncio.gather(
@@ -180,23 +185,27 @@ async def requests(engine, cpu, quick):
             )
         )
 
-    await wave("warm", "warmup", (64, 256) if cpu else (2048, 4096, 6144, 8192), 24)
-    if not await engine.reset_prefix_cache():
-        raise RuntimeError("APC reset failed")
-    base = prompt(4 * block if cpu else (8192 if quick else 65536))
-    await send("cold", base, 24, "measure", 0)
-    await send("repeat", base, 24, "measure", len(base) - block)
-    await send("extend", base + prompt(block * 4), 24, "measure", len(base))
-    if not await engine.reset_prefix_cache():
-        raise RuntimeError("APC reset failed")
-    lengths = (64, 256, 384, 512) if cpu else (4096, 8192, 12288, 16384)
-    await wave("short", "measure", lengths, 64)
-    if not quick and not cpu:
+    warm = (64, 256) if cpu else (2048, 4096, 6144, 8192)
+    short = (64, 256, 384, 512) if cpu else (4096, 8192, 12288, 16384)
+    long = () if quick or cpu else (32768, 65536, 81920, 98304)
+    total = len(warm) + len(short) + len(long) + 4  # cold, repeat, extend, drain
+    with tqdm(total=total, desc="AsyncLLM", unit="req", dynamic_ncols=True) as bar:
+        await wave("warm", "warmup", warm, 24)
         if not await engine.reset_prefix_cache():
             raise RuntimeError("APC reset failed")
-        await wave("long", "measure", (32768, 65536, 81920, 98304), 192)
-    # The worker returns completed events with a later output.
-    await send("drain", prompt(block), 4, "drain")
+        base = prompt(4 * block if cpu else (8192 if quick else 65536))
+        await send("cold", base, 24, "measure", 0)
+        await send("repeat", base, 24, "measure", len(base) - block)
+        await send("extend", base + prompt(block * 4), 24, "measure", len(base))
+        if not await engine.reset_prefix_cache():
+            raise RuntimeError("APC reset failed")
+        await wave("short", "measure", short, 64)
+        if long:
+            if not await engine.reset_prefix_cache():
+                raise RuntimeError("APC reset failed")
+            await wave("long", "measure", long, 192)
+        # The worker returns completed events with a later output.
+        await send("drain", prompt(block), 4, "drain")
     return rows
 
 

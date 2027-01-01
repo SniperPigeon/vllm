@@ -145,6 +145,26 @@ def forward_command(out, model_path):
     ]
 
 
+def run_forward(command, total):
+    from tqdm import tqdm
+
+    # vLLM prints one flushed summary per shape, outside the CUDA timing scope.
+    with (
+        subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as proc,
+        tqdm(total=total, desc="Forward", unit="case", dynamic_ncols=True) as bar,
+    ):
+        for line in proc.stdout:
+            _, marker, detail = line.partition("[forward] ")
+            if marker:
+                bar.set_postfix_str(detail.partition(":")[0], refresh=False)
+                bar.update()
+                if sys.stdout.isatty():
+                    continue
+            bar.write(line, end="")
+        if code := proc.wait():
+            raise subprocess.CalledProcessError(code, command)
+
+
 def export(out):
     path = out.parent / (out.name + ".zip")
     files = (
@@ -253,7 +273,7 @@ def main():
     os.environ["HF_HUB_OFFLINE"] = "1"
     if command != "engine":
         print("Starting exact forward benchmarks", flush=True)
-        subprocess.run(forward_command(out, model_path), check=True)
+        run_forward(forward_command(out, model_path), len(design(args.quick)))
         fit(out)
         export(out)
     if command in ("run", "engine"):
