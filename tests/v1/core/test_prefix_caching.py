@@ -48,6 +48,7 @@ from vllm.multimodal.inputs import (
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor
 from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
+from vllm.v1.core.eviction import PrefixIndex
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, Request
 from vllm.v1.core.kv_cache_utils import (
@@ -4143,6 +4144,36 @@ def test_prefix_cache_stats_disabled():
 
     # Ensure prefix_cache_stats remains None
     assert manager.prefix_cache_stats is None
+
+
+def test_idle_prefix_keeps_release_time_across_copies_and_tail_eviction():
+    size = 16
+    pool = BlockPool(4, True, size)
+    now = 10.0
+    index = PrefixIndex(pool.cached_block_hash_to_block, lambda: now)
+    pool.prefix_index = index
+    req = make_request("a", list(range(2 * size)), size, sha256)
+    root, tail, copy = pool.get_new_blocks(3)
+    pool.cache_full_blocks(req, [root, tail], 0, 2, size, 0)
+    pool.cache_full_blocks(req, [root, copy], 1, 2, size, 0)
+    assert root.block_hash is not None
+    assert index.children[root.block_hash] == 1
+    pool.free_blocks([tail, root])
+    assert pool.cached_block_hash_to_block.get_idle_duplicate() is tail
+    pool.evict_blocks({tail.block_id})
+    assert index.children[root.block_hash] == 1
+    assert root.block_hash not in index.leaves
+    released = now
+    now += 40
+    pool.evict_blocks({copy.block_id})
+    assert list(index.leaves) == [root.block_hash]
+    assert index.idle_since[root.block_id] == released
+    pool.touch([root])
+    assert not index.idle_since and not index.leaves
+    pool.free_blocks([root, copy])
+    assert index.idle_since[root.block_id] == now
+    assert pool.reset_prefix_cache()
+    assert not (index.parent or index.children or index.idle_since or index.leaves)
 
 
 def test_maybe_evict_cached_block():

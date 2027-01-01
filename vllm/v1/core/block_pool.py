@@ -14,6 +14,7 @@ from vllm.distributed.kv_events import (
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.gc_utils import gc_untrack
+from vllm.v1.core.eviction import PrefixIndex
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -67,6 +68,15 @@ class BlockHashToBlockMap:
         """Gets any block with the given block hash key."""
         block_id = self._cache.get(key)
         return None if block_id is None else self._blocks[block_id]
+
+    def get_idle_duplicate(self) -> KVCacheBlock | None:
+        """Return a free copy whose removal leaves another mapping."""
+        for ids in self._dup_ids.values():
+            for block_id in ids:
+                block = self._blocks[block_id]
+                if block.ref_cnt == 0:
+                    return block
+        return None
 
     def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
         """Checks whether the key maps to the given block ID."""
@@ -157,6 +167,7 @@ class BlockPool:
             self.blocks
         )
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
+        self.prefix_index: PrefixIndex | None = None
 
         # To represent a placeholder block with block_id=0.
         # The ref_cnt of null_block is not maintained, needs special care to
@@ -274,6 +285,10 @@ class BlockPool:
                 blk,
                 num_tokens=num_hash_tokens,
             )
+            if self.prefix_index is not None:
+                pos = num_cached_blocks + i
+                parent = blocks[pos - 1].block_hash if pos else None
+                self.prefix_index.insert(block_hash_with_group_id, parent)
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
 
@@ -620,6 +635,8 @@ class BlockPool:
                 is not None
             ):
                 removed_hashes.append(block_hash)
+                if self.prefix_index is not None:
+                    self.prefix_index.remove(block_hash, block.block_id)
         block.reset_hash()
         return removed_hashes
 
@@ -747,6 +764,8 @@ class BlockPool:
             if block.ref_cnt == 0:
                 released.append(block)
         self.free_block_queue.append_n(released)
+        if self.prefix_index is not None:
+            self.prefix_index.release(released)
 
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
         """Deprioritize free blocks so they are evicted after uncached blocks
@@ -801,6 +820,8 @@ class BlockPool:
             # candidate), so remove it.
             if block.ref_cnt == 0:
                 self.free_block_queue.remove(block)
+                if self.prefix_index is not None:
+                    self.prefix_index.touch(block)
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
@@ -849,6 +870,10 @@ class BlockPool:
         self.free_block_queue.prepend_n(blocks_to_evict_first)
         # Blocks to reuse last are appended to the end of the free queue.
         self.free_block_queue.append_n(blocks_to_evict_last)
+        if self.prefix_index is not None:
+            self.prefix_index.release(blocks_to_evict_last)
+            if evict_first:
+                self.prefix_index.release(blocks_to_evict_first)
         for pool, blocks in other_pools.items():
             pool.free_blocks(blocks, evict_first=evict_first)
 
@@ -894,6 +919,8 @@ class BlockPool:
         # Remove all hashes so that no new blocks will hit. Clear in place: a
         # new map created after the startup gc.freeze() would not be frozen.
         self.cached_block_hash_to_block.clear()
+        if self.prefix_index is not None:
+            self.prefix_index.clear()
         self.cached_block_hashes_by_block.clear()
         if self._reuse_watchers:
             self._notify_reuse(
