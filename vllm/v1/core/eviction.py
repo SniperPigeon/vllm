@@ -3,11 +3,15 @@
 """Resident prefix metadata for full-block KV eviction."""
 
 from collections import Counter, OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from vllm.v1.core.kv_cache_utils import BlockHashWithGroupId, KVCacheBlock
+from vllm.v1.core.kv_cache_utils import (
+    BlockHashWithGroupId,
+    FreeKVCacheBlockQueue,
+    KVCacheBlock,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.core.block_pool import BlockHashToBlockMap
@@ -56,10 +60,10 @@ class PrefixIndex:
 
     def remove(self, key: BlockHashWithGroupId, block_id: int) -> None:
         self.idle_since.pop(block_id, None)
+        self.leaves.pop(key, None)
         if self.cache.get_one_block(key) is not None:
             self._offer(key)
             return
-        self.leaves.pop(key, None)
         parent = self.parent.pop(key)
         if parent is not None:
             self.children[parent] -= 1
@@ -72,3 +76,40 @@ class PrefixIndex:
         self.children.clear()
         self.idle_since.clear()
         self.leaves.clear()
+
+
+class RoundRobin(PrefixIndex):
+    """Rotate idle suffixes after at most 1,024 tokens of reclamation."""
+
+    def __init__(self, cache: "BlockHashToBlockMap", block_size: int):
+        super().__init__(cache)
+        self.chunk_blocks = max(1, 1024 // block_size)
+
+    def take(self, queue: FreeKVCacheBlockQueue, count: int) -> Iterator[KVCacheBlock]:
+        """The pool unmaps each yielded block before we choose the next."""
+        for _ in range(count):
+            head = queue.fake_free_list_head.next_free_block
+            assert head is not None
+            if head.block_hash is None:
+                yield queue.popleft()
+                continue
+            spare = self.cache.get_idle_duplicate()
+            if spare is not None:
+                queue.remove(spare)
+                yield spare
+                continue
+
+            key, used = self.leaves.popitem(last=False)
+            block = self.cache.get_one_block(key)
+            assert block is not None and block.ref_cnt == 0
+            parent = self.parent[key]
+            queue.remove(block)
+            yield block
+            # The exposed parent inherits the turn even across decode allocations.
+            if (
+                used + 1 < self.chunk_blocks
+                and parent is not None
+                and parent in self.leaves
+            ):
+                self.leaves[parent] = used + 1
+                self.leaves.move_to_end(parent, last=False)

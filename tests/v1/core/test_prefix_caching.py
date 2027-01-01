@@ -48,7 +48,6 @@ from vllm.multimodal.inputs import (
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor
 from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
-from vllm.v1.core.eviction import PrefixIndex
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, Request
 from vllm.v1.core.kv_cache_utils import (
@@ -4148,10 +4147,11 @@ def test_prefix_cache_stats_disabled():
 
 def test_idle_prefix_keeps_release_time_across_copies_and_tail_eviction():
     size = 16
-    pool = BlockPool(4, True, size)
+    pool = BlockPool(4, True, size, eviction_policy="rr")
     now = 10.0
-    index = PrefixIndex(pool.cached_block_hash_to_block, lambda: now)
-    pool.prefix_index = index
+    index = pool.prefix_index
+    assert index is not None
+    index.clock = lambda: now
     req = make_request("a", list(range(2 * size)), size, sha256)
     root, tail, copy = pool.get_new_blocks(3)
     pool.cache_full_blocks(req, [root, tail], 0, 2, size, 0)
@@ -4174,6 +4174,70 @@ def test_idle_prefix_keeps_release_time_across_copies_and_tail_eviction():
     assert index.idle_since[root.block_id] == now
     assert pool.reset_prefix_cache()
     assert not (index.parent or index.children or index.idle_since or index.leaves)
+
+
+@pytest.mark.parametrize("size", [16, 32])
+@pytest.mark.parametrize("allocation", ["single", "batch", "mixed"])
+def test_round_robin_keeps_quantum_across_allocations(size, allocation):
+    quantum = 1024 // size
+    length = quantum + 2
+    pool = BlockPool(2 * length + 1, True, size, eviction_policy="rr")
+    paths = []
+    for token in (1, 2):
+        req = make_request(str(token), [token] * (length * size), size, sha256)
+        path = pool.get_new_blocks(length)
+        pool.cache_full_blocks(req, path, 0, length, size, 0)
+        pool.free_blocks(reversed(path))
+        paths.append(path[::-1])
+    a, b = paths
+    expected = a[:quantum] + b[:quantum] + a[quantum:] + b[quantum:]
+    sizes = {
+        "single": [1] * len(expected),
+        "batch": [len(expected)],
+        "mixed": [1, quantum + 1, len(expected) - quantum - 2],
+    }
+    for n in sizes[allocation]:
+        before = pool.get_num_free_blocks()
+        taken = pool.get_new_blocks(n)
+        assert [x.block_id for x in taken] == [x.block_id for x in expected[:n]]
+        assert pool.get_num_free_blocks() == before - n
+        del expected[:n]
+    assert not expected
+
+
+def test_round_robin_stops_at_forks_and_skips_reactivated_leaves():
+    size = 16
+    pool = BlockPool(6, True, size, eviction_policy="rr")
+    root, a, tail, b, other = pool.get_new_blocks(5)
+    req = make_request("a", [1, 2, 3] * size, size, sha256)
+    pool.cache_full_blocks(req, [root, a, tail], 0, 3, size, 0)
+    fork = make_request("b", req.prompt_token_ids[:size] + [4] * size, size, sha256)
+    pool.cache_full_blocks(fork, [root, b], 1, 2, size, 0)
+    cold = make_request("c", [5] * size, size, sha256)
+    pool.cache_full_blocks(cold, [other], 0, 1, size, 0)
+    pool.free_blocks([tail, b, other, a, root])
+    assert pool.get_new_blocks(1)[0] is tail
+    pool.touch([root, a])
+    pool.free_blocks([a, root])
+    assert [x.block_id for x in pool.get_new_blocks(4)] == [
+        x.block_id for x in (b, other, a, root)
+    ]
+
+
+def test_round_robin_uses_blanks_then_idle_copies_before_unique_leaves():
+    size = 16
+    pool = BlockPool(5, True, size, eviction_policy="rr")
+    old, copy, live, blank = pool.get_new_blocks(4)
+    for block, token in [(old, 1), (copy, 2), (live, 2), (blank, 3)]:
+        req = make_request(str(block.block_id), [token] * size, size, sha256)
+        pool.cache_full_blocks(req, [block], 0, 1, size, 0)
+    pool.free_blocks([old, copy, blank])
+    pool.evict_blocks({blank.block_id})
+    pool.deprioritize_blocks([old])
+    assert pool.get_new_blocks(1)[0] is blank
+    assert pool.get_new_blocks(1)[0] is copy
+    assert live.ref_cnt == 1 and live.block_hash is not None
+    assert pool.get_new_blocks(1)[0] is old
 
 
 def test_maybe_evict_cached_block():

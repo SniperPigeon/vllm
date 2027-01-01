@@ -14,7 +14,7 @@ from vllm.distributed.kv_events import (
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.gc_utils import gc_untrack
-from vllm.v1.core.eviction import PrefixIndex
+from vllm.v1.core.eviction import RoundRobin
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -133,6 +133,7 @@ class BlockPool:
         metrics_collector: Optional metrics collector for tracking block residency.
         num_hash_lookahead_tokens: Tokens after each block covered by its hash.
         medium: Storage medium reported in KV cache events.
+        eviction_policy: Select native LRU or round-robin full-block eviction.
 
     """
 
@@ -145,6 +146,7 @@ class BlockPool:
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_hash_lookahead_tokens: int = 0,
         medium: str = MEDIUM_GPU,
+        eviction_policy: str = "lru",
     ):
         assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
         self.num_gpu_blocks = num_gpu_blocks
@@ -167,7 +169,15 @@ class BlockPool:
             self.blocks
         )
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
-        self.prefix_index: PrefixIndex | None = None
+        self.prefix_index = None
+        if eviction_policy == "rr":
+            if not enable_caching or hash_block_size <= 0:
+                raise ValueError("Round-robin requires full-block prefix caching")
+            self.prefix_index = RoundRobin(
+                self.cached_block_hash_to_block, hash_block_size
+            )
+        elif eviction_policy != "lru":
+            raise ValueError(f"Unknown eviction policy: {eviction_policy}")
 
         # To represent a placeholder block with block_id=0.
         # The ref_cnt of null_block is not maintained, needs special care to
@@ -710,7 +720,20 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
-        ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        if self.prefix_index is not None:
+            ret: list[KVCacheBlock] = []
+            for block in self.prefix_index.take(self.free_block_queue, num_blocks):
+                if self._reuse_watchers:
+                    self._notify_reuse([block])
+                self._maybe_evict_cached_block(block)
+                assert block.ref_cnt == 0
+                block.ref_cnt = 1
+                if self.metrics_collector:
+                    self.metrics_collector.on_block_allocated(block)
+                ret.append(block)
+            return ret
+
+        ret = self.free_block_queue.popleft_n(num_blocks)
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
@@ -895,7 +918,10 @@ class BlockPool:
                 f"only report block IDs that were allocated by the scheduler."
             )
             block = self.blocks[block_id]
-            self._maybe_evict_cached_block(block)
+            removed = self._maybe_evict_cached_block(block)
+            if removed and self.prefix_index is not None and block.ref_cnt == 0:
+                self.free_block_queue.remove(block)
+                self.free_block_queue.prepend_n([block])
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
