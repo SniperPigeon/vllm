@@ -30,8 +30,10 @@ if [[ ${1:-} == setup ]]; then
         uv venv "$venv" --python 3.12
     fi
     # The calibration branch has no vLLM patches. Use the matching release wheel.
-    uv pip install --python "$venv/bin/python" 'vllm==0.35.0' scipy --torch-backend=auto
-    VIRTUAL_ENV="$venv" PATH="$venv/bin:$PATH" "$venv/bin/vllm" download-kernels
+    # FlashInfer uses python -m pip download to select the visible GPU's provider.
+    uv pip install --python "$venv/bin/python" 'vllm==0.35.0' scipy pip --torch-backend=auto
+    VIRTUAL_ENV="$venv" PATH="$venv/bin:$PATH" FLASHINFER_DISABLE_VERSION_CHECK=1 \
+        "$venv/bin/python" -m flashinfer download-kernels --mode minimal
     exec "$venv/bin/python" -m calibration download
 fi
 
