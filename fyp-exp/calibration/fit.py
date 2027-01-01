@@ -70,7 +70,7 @@ def read_forward(out: Path, manifest: dict):
 
 def features(row):
     p, a, d, k = (row[key] for key in ("p", "a", "d", "k"))
-    return dict(b=1, p=p, a=a, d=d, k=k, hinge=max(0, p - 256))
+    return dict(b=1, p=p, a=a, c=row["c"], d=d, k=k, hinge=max(0, p - 256))
 
 
 def regress(rows, keys):
@@ -93,6 +93,19 @@ def components(model, row):
     return max(p, d), min(p, d)
 
 
+def roofline(rows):
+    # max(beta*A, eta*C) = beta*max(A, knee*C). Fit on pure training
+    # shapes only. Zero nests the shared model without a read floor.
+    candidates = []
+    for knee in (0, 16, 32, 64, 128, 256, 512):
+        adjusted = [dict(r, a=max(r["a"], knee * r["c"])) for r in rows]
+        coeffs = regress(adjusted, "bpadk")
+        loss = sum((linear(coeffs, r) - r["actual_ms"]) ** 2 for r in adjusted)
+        candidates.append((loss, knee, coeffs))
+    _, knee, coeffs = min(candidates)
+    return dict(coeffs, c=coeffs["a"] * knee), knee
+
+
 def train(rows):
     pure = [r for r in rows if r["split"] == "train" and r["kind"] != "mixed"]
     prefills = [r for r in pure if r["p"]]
@@ -103,13 +116,16 @@ def train(rows):
         "linear": regress(pure, "bp"),
         "depth": regress(pure, "bpa"),
         "shared": regress(pure, "bpadk"),
+        "shared_c": regress(pure, "bpacdk"),
         "prefill": regress(prefills, "bpa"),
+        "prefill_c": regress(prefills, "bpac"),
         "decode": regress(decodes, "bdk"),
         "split_prefill": regress(prefills + mixed, "bpadk"),
         "piecewise_prefill": regress(
             prefills + mixed, ["b", "p", "a", "d", "k", "hinge"]
         ),
     }
+    model["roofline"], model["knee_tokens"] = roofline(pure)
     # Fit only the overlap and intercept correction on mixed training shapes.
     high, low = np.array([components(model, r) for r in mixed]).T
     actual = np.array([r["actual_ms"] for r in mixed])
@@ -130,9 +146,19 @@ def train(rows):
 def predict(model, row):
     high, low = components(model, row)
     preds = {
-        k: linear(model[k], row) for k in ("constant", "linear", "depth", "shared")
+        k: linear(model[k], row)
+        for k in ("constant", "linear", "depth", "shared", "shared_c")
     }
+    roof = model["roofline"]
+    preds["roofline"] = (
+        roof["b"]
+        + sum(roof[k] * row[k] for k in ("p", "d", "k"))
+        + max(roof["a"] * row["a"], roof["c"] * row["c"])
+    )
     preds["sum"] = high + low
+    preds["sum_c"] = (linear(model["prefill_c"], row) if row["p"] else 0) + (
+        linear(model["decode"], row) if row["d"] else 0
+    )
     preds["subtract_base"] = high + low - (model["shared_ms"] if low else 0)
     preds["overlap"] = high + model["overlap_lambda"] * low
     for name in ("split", "piecewise"):
@@ -155,6 +181,35 @@ def metrics(rows, name):
         bias_pct=error.sum() / actual.sum() * 100,
         r2=(1 - error @ error / total) if total > 0 else None,
     )
+
+
+def prefill_deltas(rows):
+    # Compare slopes at fixed query size. Base and per-token costs cancel.
+    low, high = HELD_DEPTHS
+    held = {
+        (r["c"], r["p"]): r
+        for r in rows
+        if r["kind"] == "prefill" and r["split"] == "test"
+    }
+    deltas = []
+    for p in sorted({p for c, p in held}):
+        shallow, deep = held[low, p], held[high, p]
+        for model in ("sum", "sum_c", "shared", "shared_c", "roofline"):
+            actual = deep["actual_ms"] - shallow["actual_ms"]
+            predicted = deep[model] - shallow[model]
+            deltas.append(
+                dict(
+                    p=p,
+                    c_low=low,
+                    c_high=high,
+                    model=model,
+                    actual_delta_ms=actual,
+                    predicted_delta_ms=predicted,
+                    delta_error_ms=predicted - actual,
+                    deep_error_ms=deep[model] - deep["actual_ms"],
+                )
+            )
+    return deltas
 
 
 def depth_pairs(rows):
@@ -199,7 +254,10 @@ def fit(out):
         ),
         models={
             "shared": "single regression on pure prefills and decodes",
+            "shared_c": "shared plus c, the sum of prefill prefix lengths",
+            "roofline": "b + p*P + d*D + k*K + max(a*A,c*C), training-only knee",
             "sum": "independent prefill and decode models added",
+            "sum_c": "sum with c added to independent prefill regression",
             "subtract_base": "sum minus shared_ms on mixed steps",
             "overlap": "max plus overlap_lambda times min",
             "split_phase": "split_prefill when p > 0, otherwise decode",
@@ -242,6 +300,7 @@ def fit(out):
                 f"{best['model']} {best['mae_ms']:.3f} ms, "
                 f"mean APE {best['mean_ape_pct']:.2f}%"
             )
+    write_csv(out / "prefill_deltas.csv", prefill_deltas(rows))
     write_csv(out / "predictions.csv", rows)
     write_csv(out / "metrics.csv", summary)
     (out / "models.json").write_text(json.dumps(report, indent=2, allow_nan=False))

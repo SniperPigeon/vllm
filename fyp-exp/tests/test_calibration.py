@@ -46,6 +46,26 @@ def test_mixed_cost_recovery_and_no_test_leakage(quick):
     assert train(rows) == model
 
 
+@pytest.mark.parametrize("cost", ["shared_c", "roofline"])
+def test_recover_distinct_depth_costs_on_unseen_prefixes(cost):
+    rows = []
+    for r in design():
+        f = r.features()
+        area, read = 2e-6 * f["a"], 128e-6 * f["c"]
+        attention = area + read if cost == "shared_c" else max(area, read)
+        ms = latency_ms(r) - area + attention
+        rows.append(dict(**f, kind=r.kind, split=r.split, actual_ms=ms))
+    model = train(rows)
+    for r in rows:
+        if r["split"] == "test":
+            pred = predict(model, r)
+            assert pred[cost] == pytest.approx(r["actual_ms"])
+            if r["kind"] == "decode":
+                assert pred["sum_c"] == pred["sum"]
+            elif cost == "shared_c" and r["kind"] == "prefill":
+                assert pred["sum_c"] == pytest.approx(r["actual_ms"])
+
+
 def synthetic_forward(out):
     plan(out, quick=True)
     manifest = json.loads((out / "manifest.json").read_text())
@@ -95,9 +115,13 @@ def test_export_and_transfer_metrics(tmp_path):
         metrics = list(
             csv.DictReader(z.read("synthetic/metrics.csv").decode().splitlines())
         )
+        deltas = list(
+            csv.DictReader(z.read("synthetic/prefill_deltas.csv").decode().splitlines())
+        )
         pairs = list(
             csv.DictReader(z.read("synthetic/depth_pairs.csv").decode().splitlines())
         )
+    assert deltas and all(abs(float(r["delta_error_ms"])) < 1e-8 for r in deltas)
     assert pairs and all(abs(float(r["difference_ms"])) < 1e-9 for r in pairs)
     engine = [r for r in metrics if r["split"].startswith("engine_")]
     assert {r["split"] for r in engine} == {"engine_gpu", "engine_exec", "engine_core"}

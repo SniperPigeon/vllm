@@ -158,6 +158,7 @@ def export(out):
         "metrics.csv",
         "predictions.csv",
         "depth_pairs.csv",
+        "prefill_deltas.csv",
     )
     tmp = path.with_suffix(".zip.part")
     with ZipFile(tmp, "w", ZIP_DEFLATED) as z:
