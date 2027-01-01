@@ -18,6 +18,7 @@ def main():
     )
     for sub in (cache, scheduler):
         sub.add_argument("--plan", type=Path, required=True)
+        sub.add_argument("--eviction-policy", choices=["lru", "rr"], default="lru")
         sub.add_argument(
             "--capacities",
             type=int,
@@ -63,7 +64,11 @@ def main():
                 max_num_seqs=args.max_num_seqs,
             )
         report = run_sweep(
-            ReplayPlan.load(args.plan), args.capacities, args.out, scheduling=options
+            ReplayPlan.load(args.plan),
+            args.capacities,
+            args.out,
+            scheduling=options,
+            eviction_policy=args.eviction_policy,
         )
     except (ValueError, OSError) as exc:
         parser.error(str(exc))

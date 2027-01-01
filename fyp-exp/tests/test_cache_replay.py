@@ -183,6 +183,38 @@ def test_no_returns_and_invalid_intervals(tmp_path):
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.parametrize("policy", ["lru", "rr"])
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_decode_growth_and_bulk_reservation_evict_the_same_suffix(
+    policy, scheduled, tmp_path
+):
+    size = 16
+    quantum = 1024 // size
+    length = quantum + 3
+    # One input block plus a decode long enough to cross the rotation boundary.
+    decode = quantum * size + 2
+    pressure = 1 + math.ceil((decode - 1) / size)
+    first = [1] * length
+    plan = make_plan(
+        (0, 1, first, 1),
+        (100, 101, [2] * length, 1),
+        (200, 201, [3], decode),
+        (200 + decode, 201 + decode, first + [4], 1),
+        size=size,
+    )
+    options = ScheduleOptions(step_ms=1, max_num_batched_tokens=2 * size)
+    report = run_sweep(
+        plan,
+        [2 * size * length],
+        tmp_path / "out",
+        scheduling=options if scheduled else None,
+        eviction_policy=policy,
+    )
+    assert report["policy"] == policy
+    lost = quantum if policy == "rr" else pressure
+    assert report["runs"][0]["history_loss"] == lost * size
+
+
 @pytest.mark.parametrize("budget", [10, 16, 32, 64])
 def test_chunk_budget_controls_first_output_and_decode(budget):
     plan = make_plan((100, 101, [1, 2, 3, 4], 5))

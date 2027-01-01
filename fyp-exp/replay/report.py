@@ -90,6 +90,7 @@ def run_sweep(
     output: Path,
     *,
     scheduling: ScheduleOptions | None = None,
+    eviction_policy: str = "lru",
 ) -> dict:
     """Run each capacity independently and publish the complete sweep together."""
     if output.exists():
@@ -111,9 +112,11 @@ def run_sweep(
         path = Path(tmp)
         for capacity in capacities:
             result = (
-                simulate(plan, capacity)
+                simulate(plan, capacity, eviction_policy=eviction_policy)
                 if scheduling is None
-                else simulate_scheduler(plan, capacity, scheduling)
+                else simulate_scheduler(
+                    plan, capacity, scheduling, eviction_policy=eviction_policy
+                )
             )
             runs.append(summarize(result))
             if result.failure is not None:
@@ -124,7 +127,7 @@ def run_sweep(
                 writer.writerows(result.rows)
         report = {
             **backend,
-            "policy": "vllm_default",
+            "policy": eviction_policy,
             "plan_config": plan.config,
             "shift_ms": plan.shift_ms,
             "runs": runs,

@@ -148,7 +148,11 @@ def _record_prefill_work(
 
 
 def simulate_scheduler(
-    plan: ReplayPlan, capacity_tokens: int, options: ScheduleOptions
+    plan: ReplayPlan,
+    capacity_tokens: int,
+    options: ScheduleOptions,
+    *,
+    eviction_policy: str = "lru",
 ) -> CacheResult:
     plan.validate()
     size = plan.requests[0].block_size
@@ -176,6 +180,7 @@ def simulate_scheduler(
         budget=options.max_num_batched_tokens,
         max_seqs=options.max_num_seqs,
         vocab_size=plan.config.tokens.stop,
+        eviction_policy=eviction_policy,
     )
     try:
         return _run(plan, capacity_tokens, options, scheduler)
@@ -199,6 +204,8 @@ def _run(
     active: dict[str, _Progress] = {}
     rows = []
     now = 0.0
+    if pool.prefix_index is not None:
+        pool.prefix_index.clock = lambda: now / 1000
     steps = peak = mixed = max_batch = prefill_batches = 0
     extra_prefill_ms = 0.0
     while queue.next_ms is not None or active:
@@ -272,10 +279,11 @@ def _run(
             )
             sampled.append(state.execute(count, now, finish, size, seen))
         mixed += int(0 < decoding < len(ids))
+        # Finishing requests release their KV inside update_from_output().
+        now = finish
         outputs = scheduler.update_from_output(
             batch, ModelRunnerOutput(req_ids=ids, sampled_token_ids=sampled)
         )
-        now = finish
         for client in outputs.values():
             for response in client.outputs:
                 if not response.finished:

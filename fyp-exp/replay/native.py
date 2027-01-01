@@ -22,6 +22,7 @@ def create_scheduler(
     budget: int,
     max_seqs: int,
     vocab_size: int,
+    eviction_policy: str = "lru",
 ) -> Scheduler:
     with TemporaryDirectory() as model_dir:
         LlamaConfig(
@@ -60,7 +61,10 @@ def create_scheduler(
             {"layer": spec}, FullAttentionManager.config(), block_size, spec.dcp_sharded
         )
         kv = KVCacheConfig(
-            num_blocks=slots + 1, kv_cache_tensors=[], kv_cache_groups=[group]
+            num_blocks=slots + 1,
+            kv_cache_tensors=[],
+            kv_cache_groups=[group],
+            eviction_policy=eviction_policy,
         )
         return Scheduler(
             config, kv, StructuredOutputManager(config), block_size=block_size

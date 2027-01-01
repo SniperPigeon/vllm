@@ -872,6 +872,9 @@ class KVCacheConfig:
     """The KV cache of every pipeline stage, by PP rank, resolved by the engine
     core so that both halves of a KV connector see every stage."""
 
+    eviction_policy: str = "lru"
+    """Free-block selection policy for the scheduler's KV pool."""
+
     needs_kv_cache_zeroing: bool = field(init=False)
     """Whether newly allocated attention blocks must be zeroed before use.
 

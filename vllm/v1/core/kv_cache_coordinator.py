@@ -107,6 +107,16 @@ class KVCacheCoordinator(ABC):
         )
         self.scheduler_block_size = scheduler_block_size
 
+        groups = kv_cache_config.kv_cache_groups
+        if kv_cache_config.eviction_policy == "rr" and (
+            len(groups) != 1
+            or groups[0].manager_cls is not FullAttentionManager
+            or groups[0].block_size != hash_block_size
+            or dcp_world_size != 1
+        ):
+            raise ValueError(
+                "Round-robin requires one full-attention group with full blocks"
+            )
         self.block_pool = BlockPool(
             num_gpu_blocks=kv_cache_config.num_blocks,
             enable_caching=enable_caching,
@@ -114,6 +124,7 @@ class KVCacheCoordinator(ABC):
             enable_kv_cache_events=enable_kv_cache_events,
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            eviction_policy=kv_cache_config.eviction_policy,
         )
 
         self.single_type_managers = tuple(

@@ -71,7 +71,9 @@ def _publish(
     pool.free_blocks(reversed(blocks))
 
 
-def simulate(plan: ReplayPlan, capacity_tokens: int) -> CacheResult:
+def simulate(
+    plan: ReplayPlan, capacity_tokens: int, *, eviction_policy: str = "lru"
+) -> CacheResult:
     """Replay a P3 plan from cold, with no queueing or change to source times."""
     plan.validate()
     size = plan.requests[0].block_size
@@ -80,7 +82,14 @@ def simulate(plan: ReplayPlan, capacity_tokens: int) -> CacheResult:
         raise ValueError("Capacity must fit at least one block")
     events = source_events(plan.requests)
     # vLLM reserves a null block outside the usable budget.
-    pool = BlockPool(slots + 1, enable_caching=True, hash_block_size=size)
+    pool = BlockPool(
+        slots + 1,
+        enable_caching=True,
+        hash_block_size=size,
+        eviction_policy=eviction_policy,
+    )
+    if pool.prefix_index is not None:
+        pool.prefix_index.clock = lambda: time_ms / 1000
     history = _History()
     live: dict[int, tuple[list[KVCacheBlock], int]] = {}
     rows = []
