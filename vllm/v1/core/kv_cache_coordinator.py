@@ -108,7 +108,7 @@ class KVCacheCoordinator(ABC):
         self.scheduler_block_size = scheduler_block_size
 
         groups = kv_cache_config.kv_cache_groups
-        if kv_cache_config.eviction_policy == "rr" and (
+        if kv_cache_config.eviction_policy in ("rr", "tiered_rr") and (
             len(groups) != 1
             or groups[0].manager_cls is not FullAttentionManager
             or groups[0].block_size != hash_block_size

@@ -85,6 +85,9 @@ class RoundRobin(PrefixIndex):
         super().__init__(cache)
         self.chunk_blocks = max(1, 1024 // block_size)
 
+    def _pop_leaf(self) -> tuple[BlockHashWithGroupId, int]:
+        return self.leaves.popitem(last=False)
+
     def take(self, queue: FreeKVCacheBlockQueue, count: int) -> Iterator[KVCacheBlock]:
         """The pool unmaps each yielded block before we choose the next."""
         for _ in range(count):
@@ -99,7 +102,7 @@ class RoundRobin(PrefixIndex):
                 yield spare
                 continue
 
-            key, used = self.leaves.popitem(last=False)
+            key, used = self._pop_leaf()
             block = self.cache.get_one_block(key)
             assert block is not None and block.ref_cnt == 0
             parent = self.parent[key]
@@ -113,3 +116,19 @@ class RoundRobin(PrefixIndex):
             ):
                 self.leaves[parent] = used + 1
                 self.leaves.move_to_end(parent, last=False)
+
+
+class TieredRoundRobin(RoundRobin):
+    """Prefer old idle leaves, preserving round-robin order within each tier."""
+
+    idle_threshold_s = 30.0
+
+    def _pop_leaf(self) -> tuple[BlockHashWithGroupId, int]:
+        now = self.clock()
+        # An exposed parent can be younger than the tail we just removed.
+        for key in self.leaves:
+            block = self.cache.get_one_block(key)
+            assert block is not None
+            if now > self.idle_since[block.block_id] + self.idle_threshold_s:
+                return key, self.leaves.pop(key)
+        return super()._pop_leaf()

@@ -4178,10 +4178,11 @@ def test_idle_prefix_keeps_release_time_across_copies_and_tail_eviction():
 
 @pytest.mark.parametrize("size", [16, 32])
 @pytest.mark.parametrize("allocation", ["single", "batch", "mixed"])
-def test_round_robin_keeps_quantum_across_allocations(size, allocation):
+@pytest.mark.parametrize("policy", ["rr", "tiered_rr"])
+def test_round_robin_keeps_quantum_across_allocations(size, allocation, policy):
     quantum = 1024 // size
     length = quantum + 2
-    pool = BlockPool(2 * length + 1, True, size, eviction_policy="rr")
+    pool = BlockPool(2 * length + 1, True, size, eviction_policy=policy)
     paths = []
     for token in (1, 2):
         req = make_request(str(token), [token] * (length * size), size, sha256)
@@ -4203,6 +4204,51 @@ def test_round_robin_keeps_quantum_across_allocations(size, allocation):
         assert pool.get_num_free_blocks() == before - n
         del expected[:n]
     assert not expected
+
+
+@pytest.mark.parametrize("elapsed", [30.0, 30.001])
+def test_tiered_rr_rechecks_original_release_time_at_rotation(elapsed):
+    size = 16
+    quantum = 1024 // size
+    pool = BlockPool(quantum + 3, True, size, eviction_policy="tiered_rr")
+    assert pool.prefix_index is not None
+    released = 0.1
+    now = released
+    pool.prefix_index.clock = lambda: now
+    old = pool.get_new_blocks(quantum + 1)
+    young = pool.get_new_blocks(1)
+    for token, path in enumerate((old, young)):
+        now = released + token
+        req = make_request(str(token), [token] * (len(path) * size), size, sha256)
+        pool.cache_full_blocks(req, path, 0, len(path), size, 0)
+        pool.free_blocks(reversed(path))
+    now = released + elapsed
+    pool.get_new_blocks(quantum)
+    expected = old[0] if elapsed > 30 else young[0]
+    assert pool.get_new_blocks(1)[0] is expected
+
+
+def test_tiered_rr_yields_to_older_leaf_when_parent_was_reused():
+    size = 16
+    pool = BlockPool(4, True, size, eviction_policy="tiered_rr")
+    assert pool.prefix_index is not None
+    now = 0.0
+    pool.prefix_index.clock = lambda: now
+    parent, tail, other = pool.get_new_blocks(3)
+    req = make_request("a", [1] * (2 * size), size, sha256)
+    pool.cache_full_blocks(req, [parent, tail], 0, 2, size, 0)
+    req = make_request("b", [2] * size, size, sha256)
+    pool.cache_full_blocks(req, [other], 0, 1, size, 0)
+    pool.free_blocks([tail, parent, other])
+    now = 40.0
+    pool.touch([parent])
+    pool.free_blocks([parent])
+    taken = pool.get_new_blocks(3)
+    assert [b.block_id for b in taken] == [
+        tail.block_id,
+        other.block_id,
+        parent.block_id,
+    ]
 
 
 def test_round_robin_stops_at_forks_and_skips_reactivated_leaves():

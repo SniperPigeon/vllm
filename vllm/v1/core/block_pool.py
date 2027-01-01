@@ -14,7 +14,7 @@ from vllm.distributed.kv_events import (
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.gc_utils import gc_untrack
-from vllm.v1.core.eviction import RoundRobin
+from vllm.v1.core.eviction import RoundRobin, TieredRoundRobin
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -133,7 +133,7 @@ class BlockPool:
         metrics_collector: Optional metrics collector for tracking block residency.
         num_hash_lookahead_tokens: Tokens after each block covered by its hash.
         medium: Storage medium reported in KV cache events.
-        eviction_policy: Select native LRU or round-robin full-block eviction.
+        eviction_policy: Select native LRU, round-robin or age-tiered round-robin.
 
     """
 
@@ -170,12 +170,11 @@ class BlockPool:
         )
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
         self.prefix_index = None
-        if eviction_policy == "rr":
+        if eviction_policy in ("rr", "tiered_rr"):
             if not enable_caching or hash_block_size <= 0:
                 raise ValueError("Round-robin requires full-block prefix caching")
-            self.prefix_index = RoundRobin(
-                self.cached_block_hash_to_block, hash_block_size
-            )
+            policy = TieredRoundRobin if eviction_policy == "tiered_rr" else RoundRobin
+            self.prefix_index = policy(self.cached_block_hash_to_block, hash_block_size)
         elif eviction_policy != "lru":
             raise ValueError(f"Unknown eviction policy: {eviction_policy}")
 
