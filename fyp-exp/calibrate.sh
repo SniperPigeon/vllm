@@ -5,18 +5,33 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 venv="${CALIBRATION_VENV:-$PWD/../.venv}"
+# RunPod volumes can reject chmod on native libraries, even as root.
+if [[ $(pwd -P) == /workspace/* && -z ${CALIBRATION_VENV:-} && ! -x "$venv/bin/vllm" ]]; then
+    venv="$HOME/.local/share/fyp-calibration/.venv"
+fi
 export VLLM_NO_USAGE_STATS=1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export VLLM_LOGGING_LEVEL="${VLLM_LOGGING_LEVEL:-WARNING}"
 
 if [[ ${1:-} == setup ]]; then
     command -v uv >/dev/null || { echo "Install uv first." >&2; exit 1; }
+    cache=$(uv cache dir)
+    if [[ -d $cache ]]; then
+        cache=$(cd "$cache" && pwd -P)
+    fi
+    if [[ $cache == /workspace || $cache == /workspace/* ]]; then
+        export UV_CACHE_DIR="/tmp/fyp-uv-cache-$UID"
+    fi
+    if [[ ${TMPDIR:-} == /workspace || ${TMPDIR:-} == /workspace/* ]]; then
+        export TMPDIR=/tmp
+    fi
+    echo "Installing into $venv with uv cache $(uv cache dir)"
     if [[ ! -x "$venv/bin/python" ]]; then
         uv venv "$venv" --python 3.12
     fi
     # The calibration branch has no vLLM patches. Use the matching release wheel.
     uv pip install --python "$venv/bin/python" 'vllm==0.35.0' scipy --torch-backend=auto
-    PATH="$venv/bin:$PATH" "$venv/bin/vllm" download-kernels
+    VIRTUAL_ENV="$venv" PATH="$venv/bin:$PATH" "$venv/bin/vllm" download-kernels
     exec "$venv/bin/python" -m calibration download
 fi
 
