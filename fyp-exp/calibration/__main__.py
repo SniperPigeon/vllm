@@ -18,16 +18,6 @@ from . import BLOCK, BLOCKS, BUDGET, MAX_LEN, MODEL, REVISION, SEQS, VERSION
 from .cases import design
 
 
-def download():
-    from vllm.transformers_utils.repo_utils import hf_api
-
-    return hf_api().snapshot_download(
-        MODEL,
-        revision=REVISION,
-        allow_patterns=["*.json", "*.safetensors", "*.model", "merges.txt"],
-    )
-
-
 def save(path, value):
     path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
 
@@ -223,6 +213,8 @@ def main():
     args = cli.parse_args()
     command = args.command
     if command == "download":
+        from .weights import download
+
         print(download())
         return
     if not args.out:
@@ -269,7 +261,10 @@ def main():
     else:
         save(out / "environment.json", info)
         print(f"GPU: {info['gpu']}, CUDA {info['cuda']}", flush=True)
+    from .weights import download
+
     model_path = download()
+    print(f"Validated model: {model_path}", flush=True)
     os.environ["HF_HUB_OFFLINE"] = "1"
     if command != "engine":
         print("Starting exact forward benchmarks", flush=True)

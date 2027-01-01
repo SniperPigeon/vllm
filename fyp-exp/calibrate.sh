@@ -9,6 +9,8 @@ venv="${CALIBRATION_VENV:-$PWD/../.venv}"
 if [[ $(pwd -P) == /workspace/* && -z ${CALIBRATION_VENV:-} && ! -x "$venv/bin/vllm" ]]; then
     venv="$HOME/.local/share/fyp-calibration/.venv"
 fi
+# Keep download scratch files off the volume when repairing a broken Hub cache.
+export HF_XET_CACHE="${HF_XET_CACHE:-$HOME/.local/share/fyp-calibration/xet}"
 export VLLM_NO_USAGE_STATS=1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export VLLM_LOGGING_LEVEL="${VLLM_LOGGING_LEVEL:-WARNING}"
