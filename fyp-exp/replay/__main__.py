@@ -6,6 +6,7 @@ import argparse
 from pathlib import Path
 
 import msgspec
+from service_time import CLOCKS, StepOverhead
 from workload.plan import ReplayPlan
 
 
@@ -29,10 +30,18 @@ def main():
             help="Usable KV token positions, rounded down to whole blocks",
         )
         sub.add_argument("--out", type=Path, required=True)
+    clocks = scheduler.add_mutually_exclusive_group()
+    clocks.add_argument(
+        "--clock", choices=CLOCKS, help="RTX PRO 6000 model (default hinge_gap)"
+    )
     scheduler.add_argument(
+        "--no-cpu-overhead",
+        action="store_true",
+        help="Use only the predicted forward time",
+    )
+    clocks.add_argument(
         "--step-ms",
         type=float,
-        required=True,
         help="Base virtual milliseconds per batch, not measured GPU time",
     )
     scheduler.add_argument(
@@ -60,6 +69,8 @@ def main():
 
             options = ScheduleOptions(
                 step_ms=args.step_ms,
+                clock=args.clock,
+                overhead=StepOverhead(0, 0) if args.no_cpu_overhead else StepOverhead(),
                 prefill_alpha=args.prefill_alpha,
                 prefill_beta=args.prefill_beta,
                 max_num_batched_tokens=args.max_num_batched_tokens,

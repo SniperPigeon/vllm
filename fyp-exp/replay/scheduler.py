@@ -5,6 +5,7 @@
 import math
 from dataclasses import dataclass, field
 
+from service_time import CLOCKS, StepOverhead, gpu_ms
 from workload.plan import ReplayPlan
 from workload.tokens import TokenMapper
 
@@ -26,18 +27,34 @@ from .native import create_scheduler
 
 @dataclass(frozen=True, slots=True)
 class ScheduleOptions:
-    step_ms: float
+    step_ms: float | None = None
     max_num_batched_tokens: int = 2048
     max_num_seqs: int = 4
     prefill_alpha: float = 0.0
     prefill_beta: float = 0.0
+    clock: str | None = None
+    overhead: StepOverhead = StepOverhead()
 
     def __post_init__(self):
-        if not math.isfinite(self.step_ms) or self.step_ms <= 0:
+        if self.step_ms is None:
+            if self.prefill_alpha or self.prefill_beta:
+                raise ValueError("Analytic prefill coefficients need --step-ms")
+            if self.clock is None:
+                object.__setattr__(self, "clock", CLOCKS[0])
+            if self.clock not in CLOCKS:
+                raise ValueError(f"Unknown clock: {self.clock}")
+        elif self.clock is not None:
+            raise ValueError("Choose a calibrated clock or step_ms")
+        elif not math.isfinite(self.step_ms) or self.step_ms <= 0:
             raise ValueError("step_ms must be finite and positive")
-        for cost in (self.prefill_alpha, self.prefill_beta):
+        for cost in (
+            self.prefill_alpha,
+            self.prefill_beta,
+            self.overhead.decode_ms,
+            self.overhead.prefill_ms,
+        ):
             if not math.isfinite(cost) or cost < 0:
-                raise ValueError("Prefill costs must be finite and nonnegative")
+                raise ValueError("Time costs must be finite and nonnegative")
         if not 0 < self.max_num_seqs <= self.max_num_batched_tokens:
             raise ValueError("Expected 0 < max_num_seqs <= max_num_batched_tokens")
 
@@ -126,10 +143,9 @@ class _Progress:
         )
 
 
-def _record_prefill_work(
-    scheduled: dict[str, int], active: dict[str, _Progress]
-) -> tuple[int, float]:
-    """Count executed prompt positions and integrate their context depth."""
+def _batch_work(scheduled: dict[str, int], active: dict[str, _Progress]):
+    """Keep prompt attribution separate from actual work on resumed outputs."""
+    chunks, ds = [], []
     tokens = 0
     depth = 0.0
     for rid, count in scheduled.items():
@@ -137,6 +153,16 @@ def _record_prefill_work(
         req = state.request
         end = req.num_computed_tokens
         start = end - count
+        if (
+            count == 1
+            and req.num_output_tokens
+            and not req.is_prefill_chunk
+            and state.preempted_ms is None
+            and start >= state.frontier
+        ):
+            ds.append(start)
+        else:
+            chunks.append((start, count))
         stop = min(end, req.num_prompt_tokens)
         if start < stop:
             work = (stop - start) * (start + stop) / 2
@@ -144,7 +170,7 @@ def _record_prefill_work(
             state.row["attention_work"] += work
             tokens += stop - start
             depth += work
-    return tokens, depth
+    return chunks, ds, tokens, depth
 
 
 def simulate_scheduler(
@@ -208,9 +234,13 @@ def _run(
         pool.prefix_index.clock = lambda: now / 1000
     steps = peak = mixed = max_batch = prefill_batches = 0
     extra_prefill_ms = 0.0
+    gpu_busy = cpu_busy = queued = longest = 0.0
+    streak = 0.0
+    peak_queue = multi = 0
     while queue.next_ms is not None or active:
-        if not active and queue.next_ms is not None:
-            now = max(now, queue.next_ms)
+        if not active and queue.next_ms is not None and queue.next_ms > now:
+            now = queue.next_ms
+            streak = 0.0
         for due, source in queue.arrivals(now):
             rid = source.request_id
             payload = mapper.materialize(source)
@@ -260,25 +290,35 @@ def _run(
         max_batch = max(max_batch, batch.total_num_scheduled_tokens)
         used = (capacity_tokens // size - pool.get_num_free_blocks()) * size
         peak = max(peak, used)
-        tokens, depth = _record_prefill_work(batch.num_scheduled_tokens, active)
-        prefill_batches += int(tokens > 0)
-        extra = options.prefill_alpha * tokens + options.prefill_beta * depth
-        extra_prefill_ms += extra
-        finish = now + options.step_ms + extra
+        chunks, ds, tokens, depth = _batch_work(batch.num_scheduled_tokens, active)
+        prefill_batches += bool(chunks)
+        mixed += bool(chunks and ds)
+        multi += len(chunks) > 1
+        if options.clock:
+            forward = gpu_ms(options.clock, chunks, ds)
+            overhead = options.overhead
+            cpu = overhead.prefill_ms if chunks else overhead.decode_ms
+        else:
+            extra = options.prefill_alpha * tokens + options.prefill_beta * depth
+            extra_prefill_ms += extra
+            forward = options.step_ms + extra
+            cpu = 0.0
+        elapsed = forward + cpu
+        gpu_busy += forward
+        cpu_busy += cpu
+        streak += elapsed
+        longest = max(longest, streak)
+        waiting = len(scheduler.waiting)
+        peak_queue = max(peak_queue, waiting)
+        if waiting:
+            queued += elapsed
+        finish = now + elapsed
         if not math.isfinite(finish) or finish <= now:
             raise ValueError("step_ms cannot advance this virtual clock")
         ids = list(batch.num_scheduled_tokens)
         sampled = []
-        decoding = 0
         for rid, count in batch.num_scheduled_tokens.items():
-            state = active[rid]
-            decoding += int(
-                count == 1
-                and state.request.num_output_tokens > 0
-                and not state.request.is_prefill_chunk
-            )
-            sampled.append(state.execute(count, now, finish, size, seen))
-        mixed += int(0 < decoding < len(ids))
+            sampled.append(active[rid].execute(count, now, finish, size, seen))
         # Finishing requests release their KV inside update_from_output().
         now = finish
         outputs = scheduler.update_from_output(
@@ -302,7 +342,23 @@ def _run(
             "active_peak": peak,
             "mixed_steps": mixed,
             "prefill_batches": prefill_batches,
-            "extra_prefill_ms": extra_prefill_ms,
+            "multi_prefill_batches": multi,
+            "wall_ms": now,
+            "busy_ms": gpu_busy + cpu_busy,
+            "busy_pct": 100 * (gpu_busy + cpu_busy) / now,
+            "longest_busy_ms": longest,
+            "queue_peak": peak_queue,
+            "queued_ms": queued,
+            "queued_pct": 100 * queued / now,
+            **(
+                {
+                    "gpu_busy_ms": gpu_busy,
+                    "gpu_busy_pct": 100 * gpu_busy / now,
+                    "cpu_ms": cpu_busy,
+                }
+                if options.clock
+                else {"extra_prefill_ms": extra_prefill_ms}
+            ),
             "max_batch_tokens": max_batch,
         },
     )

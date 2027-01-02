@@ -9,6 +9,7 @@ import pytest
 from replay.cache import simulate
 from replay.report import run_sweep, summarize
 from replay.scheduler import ScheduleOptions, simulate_scheduler
+from service_time import CLOCKS, StepOverhead, gpu_ms
 from workload import WorkloadRequest, WorkloadSession
 from workload.generator import generate_plan
 from workload.plan import PlanConfig, ReplayPlan, TokenConfig, Window
@@ -442,3 +443,68 @@ def test_scheduler_summary_includes_queueing_and_only_measured_prefill():
     for p in (50, 95, 99):
         assert summary[f"ttft_p{p}_ms"] == row["first_token_ms"] - row["arrival_ms"]
     assert summary["attention_work"] == measured.input_len**2 / 2
+
+
+@pytest.mark.parametrize("clock", CLOCKS)
+def test_gap_is_continuous_across_short_queries_and_uses_longest_decode(clock):
+    for p in (16, 255, 256, 257, 496, 511, 512, 513):
+        chunks = [(100, p)]
+        alone = gpu_ms(clock, chunks, [])
+        assert gpu_ms(clock, chunks, [1, 100]) == alone
+        extra = gpu_ms(clock, chunks, [200]) - alone
+        assert extra > 0
+        assert gpu_ms(clock, chunks, [200, 150]) == gpu_ms(clock, chunks, [200])
+        assert gpu_ms(clock, chunks, [300]) - alone == pytest.approx(2 * extra)
+    assert gpu_ms(clock, [], [300]) == pytest.approx(gpu_ms(clock, [], [100, 200]))
+
+
+@pytest.mark.parametrize("clock", CLOCKS)
+def test_chunks_share_one_base_but_not_each_others_depth(clock):
+    short, long = (65536, 16), (0, 2032)
+    chunks = [short, long]
+    cost = gpu_ms(clock, chunks, [])
+    shared = gpu_ms(clock, [(0, 16)], []) * 2 - gpu_ms(clock, [(0, 32)], [])
+    if clock == "sum_c_gap":
+        # The quadratic term remains per chunk, recover the intercept by differences.
+        f = lambda p: gpu_ms(clock, [(0, p)], [])
+        shared = 3 * f(16) - 3 * f(32) + f(48)
+    assert cost == pytest.approx(
+        gpu_ms(clock, [short], []) + gpu_ms(clock, [long], []) - shared
+    )
+    covered = short[0] * short[1] // sum(u for _, u in chunks)
+    assert gpu_ms(clock, chunks, [covered]) == cost
+    assert gpu_ms(clock, chunks[::-1], [covered + 1]) > cost
+
+
+@pytest.mark.parametrize("clock", CLOCKS)
+def test_calibrated_timing_and_wait_counters_exclude_idle_gaps(clock):
+    plan = make_plan((0, 1, [1], 3), (0, 1, [2], 2), (1000, 1001, [3], 1))
+    opts = ScheduleOptions(clock=clock, max_num_seqs=1)
+    cap = plan.requests[0].input_len * 4
+    run = simulate_scheduler(plan, cap, opts)
+    a, b, c = run.rows
+    summary = summarize(run)
+    assert b["wait_ms"] == a["finish_ms"]
+    assert summary["queued_ms"] == pytest.approx(b["wait_ms"])
+    assert summary["wait_p99_ms"] == b["wait_ms"]
+    assert summary["cpu_ms"] == pytest.approx(
+        3 * opts.overhead.prefill_ms + 3 * opts.overhead.decode_ms
+    )
+    assert summary["busy_ms"] == pytest.approx(
+        b["finish_ms"] + c["finish_ms"] - c["arrival_ms"]
+    )
+    assert summary["gpu_busy_pct"] < summary["busy_pct"] < 100
+    no_cpu = simulate_scheduler(plan, cap, replace(opts, overhead=StepOverhead(0, 0)))
+    assert summarize(no_cpu)["busy_ms"] == pytest.approx(summary["gpu_busy_ms"])
+
+
+def test_recovery_of_generated_tokens_charges_a_prefill_chunk():
+    plan = make_plan((0, 1, [1], 18), (0, 1, [2], 18))
+    opts = ScheduleOptions()
+    result = simulate_scheduler(plan, 4 * plan.requests[0].block_size, opts)
+    assert summarize(result)["repeated_decode"] > 0
+    assert summarize(result)["prefill_batches"] > 1
+    with pytest.raises(ValueError):
+        replace(opts, step_ms=10)
+    with pytest.raises(ValueError):
+        replace(opts, clock="unknown")

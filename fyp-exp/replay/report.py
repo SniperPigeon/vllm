@@ -49,8 +49,11 @@ def summarize(result: CacheResult) -> dict:
     else:
         summary.update(result.scheduler_stats)
         ttft = sorted(r["first_token_ms"] - r["arrival_ms"] for r in measured)
+        wait = sorted(r["wait_ms"] for r in measured)
+        summary["ttft_worst_1pct_avg_ms"] = _worst_1pct_avg(ttft)
         for p in (50, 95, 99):
             summary[f"ttft_p{p}_ms"] = _percentile(ttft, p)
+            summary[f"wait_p{p}_ms"] = _percentile(wait, p)
         summary["preempted_requests"] = sum(r["preemptions"] > 0 for r in measured)
         summary["chunked_requests"] = sum(r["partial_prefills"] > 0 for r in measured)
         for key in (
