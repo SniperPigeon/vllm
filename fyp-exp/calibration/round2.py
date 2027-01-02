@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Test four frozen timing models on a second set of forward shapes."""
+"""Evaluate the two final timing models on a second set of forward shapes."""
 
 import argparse
 import csv
@@ -10,14 +10,14 @@ import os
 import random
 from pathlib import Path
 
-import numpy as np
+from service_time import CLOCKS, gpu_ms
 
 from . import BLOCK, BLOCKS, BUDGET, MAX_LEN, MODEL, REVISION, SEQS
 from .cases import Case
 from .fit import metrics, read_measurements, write_csv
 from .forward import archive, forward_command, gpu_info, run_forward, save
 
-MODELS = ("sum_c", "sum_c_gap", "hinge_gap", "table_gap")
+MODELS = CLOCKS
 GROUPS = ("full", "mixed", "prefill", "decode", "anchor")
 QUERIES = (
     16,
@@ -59,25 +59,9 @@ def design():
     yield "anchor", 16, 2045, (32, 64, 96)
 
 
-def predictions(case, cfg):
-    c, p, ds = case.c, case.p, case.decode
-    pre, dec = cfg["prefill_c"], cfg["decode"]
-    cost = (
-        pre["b"] + pre["p"] * p + pre["c"] * c + pre["a"] * p * (c + p / 2) if p else 0
-    )
-    decode = dec["b"] + dec["k"] * sum(ds) + dec["d"] * len(ds) if ds else 0
-    base = cost + decode
-    if not p or (ds and p < 512):
-        return dict.fromkeys(MODELS, base)
-
-    depth = c / 1024
-    gap = cfg["gamma"] * max(0, max(ds, default=0) - c) / 1024
-    hinge = np.dot((1, p, depth, depth * max(0, p - 256)), cfg["hinge"])
-    lengths, intercepts, slopes = np.asarray(cfg["table"]).T
-    table = np.interp(p, lengths, intercepts + slopes * depth)
-    return dict(
-        sum_c=base, sum_c_gap=cost + gap, hinge_gap=hinge + gap, table_gap=table + gap
-    )
+def predictions(case):
+    chunks = [(case.c, case.p)] if case.p else []
+    return {clock: gpu_ms(clock, chunks, case.decode) for clock in CLOCKS}
 
 
 def targets(cfg):
@@ -103,7 +87,7 @@ def targets(cfg):
                 c=case.c,
                 p=p,
                 decode_contexts=",".join(map(str, case.decode)),
-                **predictions(case, cfg),
+                **predictions(case),
             )
         )
     if len({s["name"] for s in shapes}) != len(shapes):
