@@ -1467,6 +1467,7 @@ def get_kv_cache_configs(
         )
 
     for kv_cache_config in kv_cache_configs:
+        kv_cache_config.eviction_policy = vllm_config.cache_config.eviction_policy
         kv_cache_config.kv_tp_replicas = kv_cache_groups_tp_replicas(
             kv_cache_config.kv_cache_groups,
             vllm_config.parallel_config.tensor_parallel_size,

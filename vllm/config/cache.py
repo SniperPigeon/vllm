@@ -41,6 +41,8 @@ def _layout_from_name(layout_name: str) -> KVCacheLayout:
         ) from None
 
 
+EvictionPolicy = Literal["lru", "rr", "tiered_rr"]
+
 CacheDType = Literal[
     "auto",
     "float16",
@@ -268,6 +270,8 @@ class CacheConfig:
     sliding_window: int | None = None
     """Sliding window size for the KV cache. This is primarily set in
     `ModelConfig` and that value should be manually duplicated here."""
+    eviction_policy: EvictionPolicy = "lru"
+    """Free-block selection policy for local prefix caching."""
     enable_prefix_caching: bool = True
     """Whether to enable prefix caching."""
     prefix_caching_hash_algo: PrefixCachingHashAlgo = "sha256"
@@ -431,6 +435,7 @@ class CacheConfig:
             "is_attention_free",
             "num_gpu_blocks_override",
             "enable_prefix_caching",
+            "eviction_policy",
             "prefix_caching_hash_algo",
             "prefix_cache_retention_interval",
             # Prefix-caching implementation detail (doesn't affect compiled graph).

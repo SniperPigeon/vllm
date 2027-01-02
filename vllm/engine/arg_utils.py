@@ -74,6 +74,7 @@ from vllm.config import (
 )
 from vllm.config.cache import (
     CacheDType,
+    EvictionPolicy,
     KVOffloadingBackend,
     MambaDType,
     PrefixCachingHashAlgo,
@@ -698,6 +699,7 @@ class EngineArgs:
 
     ray_workers_use_nsight: bool = ParallelConfig.ray_workers_use_nsight
     num_gpu_blocks_override: int | None = CacheConfig.num_gpu_blocks_override
+    eviction_policy: EvictionPolicy = CacheConfig.eviction_policy
     model_loader_extra_config: dict = get_field(LoadConfig, "model_loader_extra_config")
     ignore_patterns: str | list[str] = get_field(LoadConfig, "ignore_patterns")
 
@@ -2348,6 +2350,7 @@ class EngineArgs:
             cache_dtype=resolved_cache_dtype,  # type: ignore[arg-type]
             is_attention_free=model_config.is_attention_free,
             num_gpu_blocks_override=self.num_gpu_blocks_override,
+            eviction_policy=self.eviction_policy,
             sliding_window=sliding_window,
             enable_prefix_caching=self.enable_prefix_caching,
             prefix_caching_hash_algo=self.prefix_caching_hash_algo,

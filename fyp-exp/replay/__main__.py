@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Replay a saved workload plan on the local CPU."""
+"""Replay a P3 workload with a cache, scheduler or synchronous engine."""
 
 import argparse
+import asyncio
 from pathlib import Path
 
 import msgspec
@@ -17,11 +18,22 @@ def main():
     scheduler = commands.add_parser(
         "scheduler", help="Simulate concurrent sessions with sequential requests"
     )
-    for sub in (cache, scheduler):
+    engine = commands.add_parser("engine", help="Run a P3 plan on one AsyncLLM")
+    engine.add_argument("--capacity", type=int, required=True)
+    group = engine.add_mutually_exclusive_group()
+    group.add_argument("--model-path", type=Path, help="Local pinned Qwen3 snapshot")
+    group.add_argument(
+        "--cpu-dummy",
+        action="store_true",
+        help="Smoke test with 32-token fixture blocks",
+    )
+    for sub in (cache, scheduler, engine):
         sub.add_argument("--plan", type=Path, required=True)
         sub.add_argument(
             "--eviction-policy", choices=["lru", "rr", "tiered_rr"], default="lru"
         )
+        sub.add_argument("--out", type=Path, required=True)
+    for sub in (cache, scheduler):
         sub.add_argument(
             "--capacities",
             type=int,
@@ -29,7 +41,6 @@ def main():
             required=True,
             help="Usable KV token positions, rounded down to whole blocks",
         )
-        sub.add_argument("--out", type=Path, required=True)
     clocks = scheduler.add_mutually_exclusive_group()
     clocks.add_argument(
         "--clock", choices=CLOCKS, help="RTX PRO 6000 model (default hinge_gap)"
@@ -63,6 +74,21 @@ def main():
     from .report import run_sweep
 
     try:
+        if args.backend == "engine":
+            from .engine import run_engine
+
+            summary = asyncio.run(
+                run_engine(
+                    ReplayPlan.load(args.plan),
+                    args.capacity,
+                    args.eviction_policy,
+                    args.out,
+                    str(args.model_path.resolve()) if args.model_path else None,
+                    args.cpu_dummy,
+                )
+            )
+            print(msgspec.json.format(msgspec.json.encode(summary)).decode())
+            return
         options = None
         if args.backend == "scheduler":
             from .scheduler import ScheduleOptions
