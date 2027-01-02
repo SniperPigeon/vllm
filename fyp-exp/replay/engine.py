@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from service_time import gpu_ms
 from workload.plan import ReplayPlan
 from workload.tokens import TokenMapper
 
@@ -32,7 +33,7 @@ REVISION = "cdbee75f17c01a7cc42f958dc650907174af0554"
 
 
 class ObservedScheduler(Scheduler):
-    """Only record admission, preemption and visible prompt intervals."""
+    """Buffer admission, preemption and prefill shape records until idle."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -52,6 +53,8 @@ class ObservedScheduler(Scheduler):
             raise RuntimeError("Unexpected eviction index")
         self.trace = Path(os.environ["FYP_REPLAY_TRACE"])
         self.pending = []
+        self.prefill_steps = []
+        self.step_id = 0
         self.peak = self.busy_ns = self.queued_ns = 0
         self.queued_at = {}
 
@@ -67,21 +70,35 @@ class ObservedScheduler(Scheduler):
             extra = self.requests[rid].sampling_params.extra_args
             if extra:
                 self.pending.append([extra["rid"], -1])
+        chunks, decode = [], []
         for rid, count in batch.num_scheduled_tokens.items():
             req = self.requests[rid]
+            if not req.sampling_params.extra_args:
+                continue
             end = req.num_computed_tokens
             start = end - count
-            if start >= req.num_prompt_tokens or not req.sampling_params.extra_args:
+            key = req.sampling_params.extra_args["rid"]
+            if (
+                start >= req.num_prompt_tokens
+                and count == 1
+                and not req.is_prefill_chunk
+                and all(new.req_id != rid for new in batch.scheduled_new_reqs)
+            ):
+                decode.append(start)
+                continue
+            chunks.append((key, start, count))
+            if start >= req.num_prompt_tokens:
                 continue
             self.pending.append(
                 [
-                    req.sampling_params.extra_args["rid"],
+                    key,
                     start,
                     min(end, req.num_prompt_tokens),
                     self.queued_at[rid],
                     self.step_start,
                 ]
             )
+        self.batch_shape = (chunks, decode)
         pool = self.kv_cache_manager.block_pool
         self.peak = max(self.peak, pool.num_gpu_blocks - 1 - pool.get_num_free_blocks())
         return batch
@@ -90,6 +107,12 @@ class ObservedScheduler(Scheduler):
         outputs = super().update_from_output(scheduler_output, model_runner_output)
         if scheduler_output.total_num_scheduled_tokens:
             elapsed = time.monotonic_ns() - self.step_start
+            self.step_id += 1
+            chunks, decode = self.batch_shape
+            if chunks:
+                self.prefill_steps.append(
+                    (self.step_id, self.step_start, elapsed, chunks, decode)
+                )
             self.busy_ns += elapsed
             if self.backlog:
                 self.queued_ns += elapsed
@@ -98,11 +121,18 @@ class ObservedScheduler(Scheduler):
                 with self.trace.open("a") as stream:
                     stream.write(
                         json.dumps(
-                            [self.peak, self.busy_ns, self.queued_ns, self.pending]
+                            [
+                                self.peak,
+                                self.busy_ns,
+                                self.queued_ns,
+                                self.pending,
+                                self.prefill_steps,
+                            ]
                         )
                         + "\n"
                     )
                 self.pending.clear()
+                self.prefill_steps.clear()
             self.peak = self.busy_ns = self.queued_ns = 0
         return outputs
 
@@ -137,6 +167,9 @@ async def submit(engine, name, payload, due, epoch, warm=False):
         finish_ms=(finish - epoch) / 1e6,
         num_cached_tokens=hit,
         preemptions=0,
+        prompt_work=0,
+        attention_work=0.0,
+        prefill_steps=0,
         output_len=len(tokens),
     )
 
@@ -172,6 +205,11 @@ async def drive(engine, plan, payloads):
                 rid = row["request_id"]
                 rows[rid] = row
                 queue.complete(rid, row["finish_ms"])
+                if len(rows) % 25 == 0 or len(rows) == len(plan.requests):
+                    print(
+                        f"Completed {len(rows)}/{len(plan.requests)} requests",
+                        flush=True,
+                    )
     finally:
         for task in active:
             task.cancel()
@@ -189,8 +227,22 @@ def annotate(plan, trace, epoch, rows):
     seen = set()
     peak = busy = queued_ns = 0
     size = plan.requests[0].block_size
+    batches = []
     for line in trace.read_text().splitlines():
-        blocks, busy_span, queued_span, events = json.loads(line)
+        blocks, busy_span, queued_span, events, steps = json.loads(line)
+        for step, start_ns, elapsed, chunks, ds in steps:
+            queries = [(c, u) for _, c, u in chunks]
+            batches.append(
+                dict(
+                    step=step,
+                    start_ms=(start_ns - epoch) / 1e6,
+                    core_ms=elapsed / 1e6,
+                    chunks=chunks,
+                    decode_contexts=ds,
+                    predicted_gpu_ms=gpu_ms("hinge_gap", queries, ds),
+                    isolated_prefill_ms=gpu_ms("hinge_gap", queries, []),
+                )
+            )
         busy += busy_span
         queued_ns += queued_span
         peak = max(peak, blocks * size)
@@ -200,6 +252,9 @@ def annotate(plan, trace, epoch, rows):
                 row["preemptions"] += 1
                 continue
             end, queued, admitted = rest
+            row["prompt_work"] += end - start
+            row["attention_work"] += (end * end - start * start) / 2
+            row["prefill_steps"] += 1
             if rid not in paths:
                 req = requests[rid]
                 path = paths[rid] = history.path(req, publish=True)
@@ -217,6 +272,8 @@ def annotate(plan, trace, epoch, rows):
                 label = plan.labels[rid]
                 row.update(
                     phase=label.phase,
+                    session_id=req.session_id,
+                    turn_id=req.turn_id,
                     trigger=label.trigger,
                     input_len=req.input_len,
                     eligible=eligible,
@@ -226,6 +283,9 @@ def annotate(plan, trace, epoch, rows):
                     enqueue_ms=(queued - epoch) / 1e6,
                     admit_ms=(admitted - epoch) / 1e6,
                     wait_ms=(admitted - queued) / 1e6,
+                    frontend_ms=(queued - epoch) / 1e6 - row["submit_ms"],
+                    pre_admit_ms=(admitted - epoch) / 1e6 - row["arrival_ms"],
+                    post_admit_ms=row["first_token_ms"] - (admitted - epoch) / 1e6,
                     lag_ms=row["submit_ms"] - row["arrival_ms"],
                     ttft_ms=row["first_token_ms"] - row["arrival_ms"],
                     driver_ttft_ms=row["first_token_ms"] - row["submit_ms"],
@@ -233,7 +293,7 @@ def annotate(plan, trace, epoch, rows):
             seen.update(paths[rid][start // size : end // size])
     if paths.keys() != rows.keys():
         raise RuntimeError("Missing admission events")
-    return peak, busy / 1e6, queued_ns / 1e6
+    return peak, busy / 1e6, queued_ns / 1e6, batches
 
 
 async def run_engine(
@@ -320,7 +380,10 @@ async def run_engine(
         finally:
             engine.shutdown()
         (out / "events.jsonl").write_bytes(trace.read_bytes())
-        peak, busy, queued = annotate(plan, trace, epoch, rows)
+        peak, busy, queued, batches = annotate(plan, trace, epoch, rows)
+    with (out / "prefill_steps.jsonl").open("x") as f:
+        for batch in batches:
+            f.write(json.dumps(batch) + "\n")
     with (out / "requests.csv").open("x", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(next(iter(rows.values()))))
         writer.writeheader()
@@ -329,6 +392,9 @@ async def run_engine(
     summary = dict(
         policy=policy,
         status="ok",
+        prediction_clock="hinge_gap",
+        prefill_batches=len(batches),
+        mixed_batches=sum(bool(b["decode_contexts"]) for b in batches),
         max_model_len=plan.config.max_model_len,
         max_num_batched_tokens=args.max_num_batched_tokens,
         max_num_seqs=args.max_num_seqs,
@@ -351,7 +417,14 @@ async def run_engine(
     )
     summary["busy_pct"] = 100 * busy / summary["wall_ms"]
     summary["queued_pct"] = 100 * queued / summary["wall_ms"]
-    for key in ("history_loss", "eligible", "hit", "preemptions"):
+    for key in (
+        "history_loss",
+        "eligible",
+        "hit",
+        "preemptions",
+        "prompt_work",
+        "attention_work",
+    ):
         summary[key] = sum(r[key] for r in measured)
     for key in ("wait", "ttft", "driver_ttft", "lag", "history_loss"):
         values = sorted(

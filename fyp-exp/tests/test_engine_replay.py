@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -101,8 +102,36 @@ def test_engine_checks_closed_loop_hits_and_pressure(tmp_path, policy):
     assert (summary["gpu_blocks"] - 1) * summary["block_size"] == capacity
     assert 0 < summary["active_peak"] <= capacity
     assert 0 < summary["history_loss"] == summary["eligible"] - summary["hit"]
+    steps = [
+        json.loads(line)
+        for line in (out / "prefill_steps.jsonl").read_text().splitlines()
+    ]
+    assert len(steps) == summary["prefill_batches"]
+    assert len(steps) == len({s["step"] for s in steps})
+    work = Counter()
+    area = Counter()
+    for s in steps:
+        assert s["core_ms"] > 0
+        assert s["predicted_gpu_ms"] >= s["isolated_prefill_ms"] > 0
+        for rid, c, u in s["chunks"]:
+            length = int(rows[rid]["input_len"])
+            stop = min(c + u, length)
+            if c < stop:
+                work[rid] += stop - c
+                area[rid] += (stop**2 - c**2) / 2
     for req in plan.requests:
         row = rows[req.request_id]
+        assert int(row["prompt_work"]) == work[req.request_id]
+        assert float(row["attention_work"]) == area[req.request_id]
+        assert float(row["ttft_ms"]) == pytest.approx(
+            sum(
+                float(row[k])
+                for k in ("lag_ms", "frontend_ms", "wait_ms", "post_admit_ms")
+            )
+        )
+        assert float(row["ttft_ms"]) == pytest.approx(
+            float(row["pre_admit_ms"]) + float(row["post_admit_ms"])
+        )
         due = (
             float(rows[req.predecessor_id]["finish_ms"]) + req.gap_ms
             if req.predecessor_id
